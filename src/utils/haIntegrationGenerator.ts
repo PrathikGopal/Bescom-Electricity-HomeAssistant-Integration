@@ -24,8 +24,8 @@ export function generateIntegrationFiles(): GeneratedFile[] {
       iot_class: 'cloud_polling',
       issue_tracker:
         'https://github.com/PrathikGopal/Bescom-Electricity-HomeAssistant-Integration/issues',
-      requirements: ['beautifulsoup4>=4.12.0'],
-      version: '1.1.0',
+      requirements: ['beautifulsoup4>=4.12.0', 'cryptography>=41.0.0'],
+      version: '1.2.0',
     },
     null,
     2
@@ -222,8 +222,8 @@ from .const import (
 )
 
 POLLING_SOURCES = {
-    "portal_and_imap": "BESCOM Portal + IMAP E-Bill Alert",
-    "portal_playwright": "BESCOM Portal via Sidecar Bridge",
+    "portal_and_imap": "BESCOM Portal Direct API + IMAP E-Bill Alert",
+    "portal_playwright": "BESCOM Portal Direct API / Sidecar Bridge",
     "imap_only": "IMAP E-Bill Email Alerts Only",
     "webhook_push": "Webhook / Service Push Only",
 }
@@ -346,21 +346,27 @@ class BescomOptionsFlow(config_entries.OptionsFlow):
 
 from __future__ import annotations
 
+import base64
 from datetime import datetime, timedelta
 import email
+import hashlib
 import imaplib
+import json
 import logging
+import os
 import re
 from typing import Any
 
 import aiohttp
 from bs4 import BeautifulSoup
+from cryptography.hazmat.primitives import padding as sym_padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import (
     CONF_ACCOUNT_ID,
@@ -384,11 +390,89 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
-BESCOM_PORTAL_URL = "https://www.bescom.co.in/bescom/main/online-services"
+BESCOM_WSS_BASE = "https://bescom.co.in:8081/bescom"
+BESCOM_CCB_BASE = "https://bescom.co.in:8081/ccb-escom"
+BESCOM_CRYPTO_KEY = "b57ea4714sd2d6ahi7896e8"
+BESCOM_APP_SERVICE_KEY = "$3z$23$JBC7QqHzHEzJ/TzoS5qH4.Morw8ublIgfA.0byOEKrvnMyOr1K8Aj"
+BESCOM_HEADERS = {
+    "Content-Type": "application/json",
+    "appServiceKey": BESCOM_APP_SERVICE_KEY,
+    "Origin": "https://www.bescom.co.in",
+    "Referer": "https://www.bescom.co.in/",
+    "User-Agent": "Mozilla/5.0 (compatible; HomeAssistant-BESCOM/1.2.0)",
+}
+
+
+def _encrypt_bescom_cdata(payload: dict[str, Any]) -> str:
+    """Encrypt request payload using BESCOM WSS AES-256-CBC + PBKDF2-SHA1."""
+    salt = os.urandom(32)
+    iv = os.urandom(16)
+    key = hashlib.pbkdf2_hmac(
+        "sha1", BESCOM_CRYPTO_KEY.encode("utf-8"), salt, 1989, dklen=32
+    )
+    padder = sym_padding.PKCS7(128).padder()
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    padded = padder.update(raw) + padder.finalize()
+    cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
+    encryptor = cipher.encryptor()
+    ciphertext = encryptor.update(padded) + encryptor.finalize()
+    return salt.hex() + iv.hex() + base64.b64encode(ciphertext).decode("ascii")
+
+
+def _decrypt_bescom_cdata(cdata: str) -> dict[str, Any]:
+    """Decrypt _cdata response payload returned by BESCOM WSS endpoints."""
+    salt = bytes.fromhex(cdata[:64])
+    iv = bytes.fromhex(cdata[64:96])
+    ciphertext = base64.b64decode(cdata[96:])
+    key = hashlib.pbkdf2_hmac(
+        "sha1", BESCOM_CRYPTO_KEY.encode("utf-8"), salt, 1989, dklen=32
+    )
+    cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
+    decryptor = cipher.decryptor()
+    padded = decryptor.update(ciphertext) + decryptor.finalize()
+    unpadder = sym_padding.PKCS7(128).unpadder()
+    plaintext = (unpadder.update(padded) + unpadder.finalize()).decode("utf-8")
+    return json.loads(plaintext)
+
+
+def _parse_bescom_date(raw: Any) -> str | None:
+    """Normalize BESCOM MM-DD-YYYY or ISO timestamps into YYYY-MM-DD."""
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if re.match(r"^\\d{4}-\\d{2}-\\d{2}", text):
+        return text[:10]
+    cleaned = text.replace("/", "-")
+    for fmt in ("%m-%d-%Y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(cleaned, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return None
+
+
+def _safe_float(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    try:
+        return float(str(val).replace(",", "").strip())
+    except (ValueError, TypeError):
+        return None
+
+
+def _safe_int(val: Any) -> int | None:
+    if val is None or val == "":
+        return None
+    try:
+        return int(float(str(val).replace(",", "").strip()))
+    except (ValueError, TypeError):
+        return None
 
 
 class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
-    """Per-account coordinator polling BESCOM portal, IMAP alerts, or service pushes."""
+    """Per-account coordinator polling BESCOM portal API, IMAP alerts, or service pushes."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self.entry = entry
@@ -440,14 +524,25 @@ class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     ) -> None:
         """Store a newly fetched or pushed BESCOM bill for this Account ID."""
         prev = self._state.get("latest_bill") or {}
-        merged = {**prev, **bill_payload}
-        bill_no = str(merged.get("bill_no", "")).strip()
+        incoming_bill_no = str(bill_payload.get("bill_no", "")).strip()
+        prev_bill_no = str(prev.get("bill_no", "")).strip()
 
+        if incoming_bill_no and prev_bill_no and incoming_bill_no != prev_bill_no:
+            merged = dict(bill_payload)
+        else:
+            merged = {**prev, **bill_payload}
+
+        bill_no = str(merged.get("bill_no", "")).strip()
         if bill_no and bill_no not in self._state["known_bill_nos"]:
             self._state["known_bill_nos"].append(bill_no)
             self._state["new_bill_available"] = merged.get("status", "unpaid") != "paid"
         elif merged.get("status") == "paid":
             self._state["new_bill_available"] = False
+        elif merged.get("status") == "unpaid" and bill_no:
+            self._state["new_bill_available"] = True
+
+        if merged.get("rr_number") and not self.rr_number:
+            self.rr_number = str(merged["rr_number"]).strip()
 
         self._state["latest_bill"] = merged
         self._state["last_checked"] = datetime.now().isoformat(timespec="seconds")
@@ -472,26 +567,236 @@ class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return dict(self._state)
 
         fetched: dict[str, Any] | None = None
+        used_source = self.polling_source
 
         if self.polling_source in ("portal_playwright", "portal_and_imap") and self.bridge_url:
             fetched = await self._fetch_from_bridge()
+            if fetched:
+                used_source = "bridge"
+
+        if fetched is None and self.polling_source in ("portal_playwright", "portal_and_imap"):
+            fetched = await self._fetch_from_bescom_portal()
+            if fetched:
+                used_source = "bescom_portal_api"
 
         if (
-            fetched is None
-            and self.polling_source in ("imap_only", "portal_and_imap")
+            self.polling_source in ("imap_only", "portal_and_imap")
             and self.imap_username
             and self.imap_password
         ):
-            fetched = await self.hass.async_add_executor_job(self._fetch_from_imap_sync)
-
-        if fetched is None and self.polling_source in ("portal_playwright", "portal_and_imap"):
-            await self._probe_bescom_portal()
+            imap_bill = await self.hass.async_add_executor_job(self._fetch_from_imap_sync)
+            if imap_bill:
+                if fetched is None:
+                    fetched = imap_bill
+                    used_source = "imap"
+                elif str(imap_bill.get("bill_no", "")).strip() == str(
+                    fetched.get("bill_no", "")
+                ).strip():
+                    fetched = {**fetched, **imap_bill}
 
         if fetched:
-            await self.async_ingest_bill(fetched, source=self.polling_source)
+            await self.async_ingest_bill(fetched, source=used_source)
+        else:
+            await self._async_save()
 
-        await self._async_save()
         return dict(self._state)
+
+    async def _post_bescom_api(
+        self, session: aiohttp.ClientSession, path: str, payload: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Call an encrypted BESCOM WSS POST endpoint and decrypt its response."""
+        url = f"{BESCOM_WSS_BASE}{path}"
+        body = {"_cdata": _encrypt_bescom_cdata(payload)}
+        try:
+            async with session.post(
+                url,
+                json=body,
+                headers=BESCOM_HEADERS,
+                timeout=aiohttp.ClientTimeout(total=25),
+            ) as resp:
+                if resp.status != 200:
+                    _LOGGER.debug("BESCOM API %s returned HTTP %s", path, resp.status)
+                    return None
+                data = await resp.json(content_type=None)
+                if isinstance(data, dict) and "_cdata" in data:
+                    return _decrypt_bescom_cdata(data["_cdata"])
+                return data if isinstance(data, dict) else None
+        except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+            _LOGGER.debug("BESCOM API %s failed for %s: %s", path, self.account_id, err)
+            return None
+
+    async def _fetch_from_bescom_portal(self) -> dict[str, Any] | None:
+        """Fetch live consumer, billing history, and meter details from BESCOM portal APIs."""
+        session = async_get_clientsession(self.hass)
+        consumer_entity: dict[str, Any] = {}
+
+        try:
+            async with session.get(
+                f"{BESCOM_CCB_BASE}/api/getCustomerEntity",
+                params={"ConsumerAccountId": self.account_id},
+                headers={"appServiceKey": BESCOM_APP_SERVICE_KEY},
+                timeout=aiohttp.ClientTimeout(total=25),
+            ) as resp:
+                if resp.status == 200:
+                    raw_entity = await resp.json(content_type=None)
+                    if isinstance(raw_entity, dict):
+                        consumer_entity = raw_entity.get("consumerEntity") or {}
+        except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+            _LOGGER.debug("BESCOM getCustomerEntity failed for %s: %s", self.account_id, err)
+
+        if not consumer_entity:
+            enc_resp = await self._post_bescom_api(
+                session,
+                "/api/v1/getCustomerEntityFromCcbEncrypted",
+                {"accountId": self.account_id},
+            )
+            if enc_resp:
+                consumer_entity = enc_resp.get("consumerEntity") or {}
+
+        history_resp = await self._post_bescom_api(
+            session,
+            "/api/getBillingHistory",
+            {"accountId": self.account_id, "numOfMonths": 12},
+        )
+        bill_details_resp = await self._post_bescom_api(
+            session,
+            "/api/billdetails",
+            {
+                "accountNumber": self.account_id,
+                "billCondition": None,
+                "billDate": None,
+                "billId": None,
+                "cisDivision": 0,
+                "selectedBillDate": None,
+            },
+        )
+        ccc_resp = await self._post_bescom_api(
+            session,
+            "/api/v1/ccc/getAccountDetails",
+            {"accountId": self.account_id},
+        )
+
+        bill_info = (bill_details_resp or {}).get("CustomerAccountBillInfo") or {}
+        history_list = (history_resp or {}).get("billConsumptionDetails") or []
+        latest_hist = history_list[0] if history_list else {}
+        ccc_data = (ccc_resp or {}).get("data") or {}
+
+        bill_id = (
+            bill_info.get("billId")
+            or (history_resp or {}).get("lastBillID")
+            or latest_hist.get("billID")
+        )
+        if not bill_id:
+            _LOGGER.warning(
+                "No bill records returned by BESCOM portal for Account ID %s",
+                self.account_id,
+            )
+            return None
+
+        meter_resp = await self._post_bescom_api(
+            session, "/api/getMeterDetails", {"billId": str(bill_id)}
+        )
+        meter = meter_resp if (meter_resp and meter_resp.get("status") == "SUCCESS") else {}
+
+        # Parse "total;arrears;current_demand" from billing history when available
+        hist_parts = str(latest_hist.get("currentAmount", "")).split(";")
+        hist_total = _safe_float(hist_parts[0]) if len(hist_parts) >= 1 else None
+        hist_arrears = _safe_float(hist_parts[1]) if len(hist_parts) >= 2 else None
+        hist_demand = _safe_float(hist_parts[2]) if len(hist_parts) >= 3 else None
+
+        net_payable = _safe_float(bill_info.get("currentAmount"))
+        if net_payable is None:
+            net_payable = hist_total
+
+        if net_payable is None:
+            return None
+
+        due_balance = _safe_float(consumer_entity.get("dueAmount"))
+        if due_balance is None:
+            due_balance = _safe_float(bill_info.get("dueAmount"))
+        status = "paid" if (due_balance is not None and due_balance <= 0) else "unpaid"
+
+        due_date = _parse_bescom_date(
+            bill_info.get("dueDate") or consumer_entity.get("billDueDate")
+        )
+        bill_date = _parse_bescom_date(
+            bill_info.get("billDate") or latest_hist.get("billDate")
+        )
+        start_date = _parse_bescom_date(meter.get("StartReadDateTime"))
+        end_date = _parse_bescom_date(meter.get("EndReadDateTime"))
+        reading_date = end_date or bill_date
+        bill_period = (
+            f"{start_date} to {end_date}"
+            if start_date and end_date
+            else (bill_date or None)
+        )
+
+        consumption = _safe_int(meter.get("Usage"))
+        if consumption is None:
+            consumption = _safe_int(latest_hist.get("sQAmount1"))
+
+        prev_reading = _safe_int(meter.get("PreviousReading"))
+        pres_reading = _safe_int(meter.get("CurrentReading"))
+
+        recent_bills = [
+            {
+                "bill_no": str(item.get("billID", "")),
+                "bill_date": _parse_bescom_date(item.get("billDate")),
+                "consumption_units": _safe_int(item.get("sQAmount1")),
+                "net_payable": _safe_float(
+                    str(item.get("currentAmount", "")).split(";")[0]
+                ),
+            }
+            for item in history_list[:6]
+        ]
+
+        result: dict[str, Any] = {
+            "bill_no": str(bill_id).strip(),
+            "net_payable": net_payable,
+            "due_balance": due_balance if due_balance is not None else net_payable,
+            "status": status,
+            "constant": 1,
+            "recent_bills": recent_bills,
+        }
+        if consumption is not None:
+            result["consumption_units"] = consumption
+        if prev_reading is not None:
+            result["prev_reading"] = prev_reading
+        if pres_reading is not None:
+            result["pres_reading"] = pres_reading
+        if reading_date:
+            result["reading_date"] = reading_date
+        if due_date:
+            result["due_date"] = due_date
+        if bill_period:
+            result["bill_period"] = bill_period
+        if hist_arrears is not None:
+            result["arrears"] = hist_arrears
+        if hist_demand is not None:
+            result["current_demand"] = hist_demand
+        if meter.get("MeterID"):
+            result["meter_id"] = str(meter["MeterID"])
+        if ccc_data.get("RRNo"):
+            result["rr_number"] = str(ccc_data["RRNo"]).strip()
+        if ccc_data.get("ConsumerName") or consumer_entity.get("accountName"):
+            result["consumer_name"] = str(
+                ccc_data.get("ConsumerName") or consumer_entity.get("accountName")
+            ).strip()
+        if ccc_data.get("SubDivisionName") or consumer_entity.get("subdivisionName"):
+            result["subdivision"] = str(
+                ccc_data.get("SubDivisionName") or consumer_entity.get("subdivisionName")
+            ).strip()
+        if ccc_data.get("ApplicableTariff") or consumer_entity.get("tariff"):
+            result["tariff"] = str(
+                ccc_data.get("ApplicableTariff") or consumer_entity.get("tariff")
+            ).strip()
+        sanctioned_kw = _safe_float(
+            ccc_data.get("SanctionLoadKW") or consumer_entity.get("loadKw")
+        )
+        if sanctioned_kw is not None:
+            result["sanctioned_load_kw"] = sanctioned_kw
+
+        return result
 
     async def _fetch_from_bridge(self) -> dict[str, Any] | None:
         """Query optional local BESCOM portal Playwright/BBPS bridge."""
@@ -509,18 +814,6 @@ class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except (aiohttp.ClientError, TimeoutError) as err:
             _LOGGER.debug("BESCOM bridge unreachable (%s): %s", self.bridge_url, err)
         return None
-
-    async def _probe_bescom_portal(self) -> None:
-        """Verify BESCOM online services portal reachability."""
-        session = async_get_clientsession(self.hass)
-        try:
-            async with session.get(
-                BESCOM_PORTAL_URL, timeout=aiohttp.ClientTimeout(total=15)
-            ) as resp:
-                if resp.status >= 500:
-                    raise UpdateFailed(f"BESCOM portal returned HTTP {resp.status}")
-        except (aiohttp.ClientError, TimeoutError) as err:
-            _LOGGER.debug("BESCOM portal probe skipped: %s", err)
 
     def _fetch_from_imap_sync(self) -> dict[str, Any] | None:
         """Scan IMAP inbox for BESCOM e-bill emails referencing this account_id."""
@@ -659,6 +952,8 @@ SENSORS: tuple[BescomSensorDescription, ...] = (
             "bill_no": bill.get("bill_no"),
             "bill_period": bill.get("bill_period"),
             "due_date": bill.get("due_date"),
+            "due_balance": bill.get("due_balance"),
+            "current_demand": bill.get("current_demand"),
             "fixed_charges": bill.get("fixed_charges"),
             "energy_charges": bill.get("energy_charges"),
             "fppca_charges": bill.get("fppca_charges"),
@@ -669,6 +964,12 @@ SENSORS: tuple[BescomSensorDescription, ...] = (
             "true_up_tax": bill.get("true_up_tax"),
             "arrears": bill.get("arrears"),
             "payment_status": bill.get("status"),
+            "consumer_name": bill.get("consumer_name"),
+            "subdivision": bill.get("subdivision"),
+            "tariff": bill.get("tariff"),
+            "sanctioned_load_kw": bill.get("sanctioned_load_kw"),
+            "meter_id": bill.get("meter_id"),
+            "recent_bills": bill.get("recent_bills"),
         },
     ),
     BescomSensorDescription(

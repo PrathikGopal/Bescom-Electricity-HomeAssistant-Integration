@@ -5,7 +5,7 @@ A multi-account Home Assistant custom integration for **BESCOM** (Bangalore Elec
 ## Features
 
 - **Multi-Account Support**: Add multiple 10-digit BESCOM Account IDs (e.g., `Home`, `Office`, `Rental`) via **Settings → Devices & Services → Add Integration**. Each account gets its own Home Assistant device, storage file, and namespaced entities.
-- **Flexible Bill Retrieval**: Supports automated IMAP e-bill email parsing, an optional local portal/Playwright sidecar bridge, or direct Home Assistant service/webhook pushes (`bescom_bill.push_bill`).
+- **Direct BESCOM Portal Polling**: Automatically fetches your latest bill amount, unpaid balance, due date, consumption (kWh), previous/present meter readings, and 12-month history directly from BESCOM using just your 10-digit Account ID—no login, captcha, or extra bridge required. Optional IMAP e-bill parsing, sidecar bridge, and `bescom_bill.push_bill` service pushes are also supported for itemized charge breakdowns.
 - **New Bill & Overdue Binary Sensors**: Automatically flips `binary_sensor.bescom_<account>_new_bill_available` to `on` when a new `bill_no` is detected, and monitors `due_date` for overdue alerts.
 - **Energy Dashboard Compatible**: Exposes `sensor.bescom_<account>_meter_reading` with `device_class: energy` and `state_class: total_increasing`.
 - **Full Itemized Attributes**: Exposes Fixed Charges, Energy Charges, FPPCA, P&G Surcharge, Tax (9%), Interest, True-Up Charges, Arrears, Recorded MD, and Power Factor.

@@ -37,8 +37,8 @@ from .const import (
 )
 
 POLLING_SOURCES = {
-    "portal_and_imap": "BESCOM Portal + IMAP E-Bill Alert",
-    "portal_playwright": "BESCOM Portal via Sidecar Bridge",
+    "portal_and_imap": "BESCOM Portal Direct API + IMAP E-Bill Alert",
+    "portal_playwright": "BESCOM Portal Direct API / Sidecar Bridge",
     "imap_only": "IMAP E-Bill Email Alerts Only",
     "webhook_push": "Webhook / Service Push Only",
 }
