@@ -55,7 +55,7 @@ BESCOM_HEADERS = {
     "appServiceKey": BESCOM_APP_SERVICE_KEY,
     "Origin": "https://www.bescom.co.in",
     "Referer": "https://www.bescom.co.in/",
-    "User-Agent": "Mozilla/5.0 (compatible; HomeAssistant-BESCOM/2026.12.0)",
+    "User-Agent": "Mozilla/5.0 (compatible; HomeAssistant-BESCOM/2026.12.1)",
 }
 
 
@@ -224,7 +224,11 @@ class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self._async_save()
         self.async_set_updated_data(dict(self._state))
 
-        if not prev and self.entry.entry_id in self.hass.data.get(DOMAIN, {}):
+        prev_keys = {k for k, v in prev.items() if v is not None}
+        merged_keys = {k for k, v in merged.items() if v is not None}
+        if (
+            not prev or bool(merged_keys - prev_keys)
+        ) and self.entry.entry_id in self.hass.data.get(DOMAIN, {}):
             self.hass.async_create_task(
                 self.hass.config_entries.async_reload(self.entry.entry_id)
             )
@@ -383,7 +387,16 @@ class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         meter_resp = await self._post_bescom_api(
             session, "/api/getMeterDetails", {"billId": str(bill_id)}
         )
-        meter = meter_resp if (meter_resp and meter_resp.get("status") == "SUCCESS") else {}
+        meter = (
+            meter_resp
+            if isinstance(meter_resp, dict)
+            and (
+                meter_resp.get("status") == "SUCCESS"
+                or meter_resp.get("statusMsg") == "SUCCESS"
+                or "CurrentReading" in meter_resp
+            )
+            else {}
+        )
 
         # Parse "total;arrears;current_demand" from billing history when available
         hist_parts = str(latest_hist.get("currentAmount", "")).split(";")

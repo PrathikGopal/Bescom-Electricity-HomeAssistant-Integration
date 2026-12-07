@@ -25,7 +25,7 @@ export function generateIntegrationFiles(): GeneratedFile[] {
       issue_tracker:
         'https://github.com/PrathikGopal/Bescom-Electricity-HomeAssistant-Integration/issues',
       requirements: ['beautifulsoup4>=4.12.0', 'cryptography>=41.0.0'],
-      version: '2026.12.0',
+      version: '2026.12.1',
     },
     null,
     2
@@ -399,7 +399,7 @@ BESCOM_HEADERS = {
     "appServiceKey": BESCOM_APP_SERVICE_KEY,
     "Origin": "https://www.bescom.co.in",
     "Referer": "https://www.bescom.co.in/",
-    "User-Agent": "Mozilla/5.0 (compatible; HomeAssistant-BESCOM/2026.12.0)",
+    "User-Agent": "Mozilla/5.0 (compatible; HomeAssistant-BESCOM/2026.12.1)",
 }
 
 
@@ -568,7 +568,11 @@ class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self._async_save()
         self.async_set_updated_data(dict(self._state))
 
-        if not prev and self.entry.entry_id in self.hass.data.get(DOMAIN, {}):
+        prev_keys = {k for k, v in prev.items() if v is not None}
+        merged_keys = {k for k, v in merged.items() if v is not None}
+        if (
+            not prev or bool(merged_keys - prev_keys)
+        ) and self.entry.entry_id in self.hass.data.get(DOMAIN, {}):
             self.hass.async_create_task(
                 self.hass.config_entries.async_reload(self.entry.entry_id)
             )
@@ -727,7 +731,16 @@ class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         meter_resp = await self._post_bescom_api(
             session, "/api/getMeterDetails", {"billId": str(bill_id)}
         )
-        meter = meter_resp if (meter_resp and meter_resp.get("status") == "SUCCESS") else {}
+        meter = (
+            meter_resp
+            if isinstance(meter_resp, dict)
+            and (
+                meter_resp.get("status") == "SUCCESS"
+                or meter_resp.get("statusMsg") == "SUCCESS"
+                or "CurrentReading" in meter_resp
+            )
+            else {}
+        )
 
         # Parse "total;arrears;current_demand" from billing history when available
         hist_parts = str(latest_hist.get("currentAmount", "")).split(";")
@@ -1681,8 +1694,8 @@ cards:
       title: New BESCOM Monthly Bill Available
       content: >-
         **Account ID:** {{ state_attr('sensor.bescom_home_net_payable', 'account_id') }}
-        **Bill Period:** {{ state_attr('sensor.bescom_home_net_payable', 'bill_period') }}
-        **Amount Due:** ₹{{ states('sensor.bescom_home_due_balance') }}
+        **Bill Period:** {{ states('sensor.bescom_home_bill_period') }}
+        **Due Balance:** ₹{{ states('sensor.bescom_home_due_balance') }}
         **Due Date:** {{ states('sensor.bescom_home_due_date') }}
 
   - type: grid
@@ -1712,10 +1725,14 @@ cards:
     title: BESCOM Bill Breakdown
     show_header_toggle: false
     entities:
+      - entity: sensor.bescom_home_payment_status
+        name: Payment Status
       - entity: sensor.bescom_home_due_balance
         name: Due Balance
       - entity: sensor.bescom_home_current_demand
         name: Current Demand
+      - entity: sensor.bescom_home_bill_period
+        name: Bill Period
       - entity: sensor.bescom_home_meter_reading
         name: Present Meter Reading
       - entity: sensor.bescom_home_previous_meter_reading
@@ -1933,10 +1950,14 @@ export function generateLovelaceYaml(accounts: BescomAccountEntry[]): string {
             title: "${label} (${config.accountId}) Breakdown"
             show_header_toggle: false
             entities:
+              - entity: sensor.${slug}_payment_status
+                name: Payment Status
               - entity: sensor.${slug}_due_balance
                 name: Due Balance
               - entity: sensor.${slug}_current_demand
                 name: Current Demand
+              - entity: sensor.${slug}_bill_period
+                name: Bill Period
               - entity: sensor.${slug}_meter_reading
                 name: Present Meter Reading
               - entity: sensor.${slug}_previous_meter_reading
@@ -1945,6 +1966,8 @@ export function generateLovelaceYaml(accounts: BescomAccountEntry[]): string {
                 name: Days Until Due
               - entity: sensor.${slug}_last_payment_amount
                 name: Last Payment Amount
+              - entity: sensor.${slug}_last_payment_date
+                name: Last Payment Date
               - entity: sensor.${slug}_sanctioned_load
                 name: Sanctioned Load (${config.sanctionedLoadKw.toFixed(1)} kW)
               - type: button

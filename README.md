@@ -117,7 +117,7 @@ For an account nicknamed `Home` (slug `bescom_home`), the integration creates:
 | `binary_sensor.bescom_home_new_bill_available` | `update` | `on` when an unpaid monthly bill is available |
 | `binary_sensor.bescom_home_bill_overdue` | `problem` | `on` if current date is past `due_date` while unpaid |
 
-*(Optional itemized sensors—`sensor.bescom_home_fixed_charges`, `sensor.bescom_home_energy_charges`, `sensor.bescom_home_recorded_md`, and `sensor.bescom_home_power_factor`—are created automatically only when those fields are supplied via IMAP or `bescom_bill.push_bill`, preventing `Unknown` entities.)*
+*(Any field not yet populated by BESCOM for the current cycle—including optional itemized tariff sensors `sensor.bescom_home_fixed_charges`, `sensor.bescom_home_energy_charges`, `sensor.bescom_home_recorded_md`, and `sensor.bescom_home_power_factor`—is automatically omitted to avoid `Unknown` entities, and newly populated entities appear automatically as soon as BESCOM publishes them.)*
 
 ### Services
 
@@ -154,8 +154,8 @@ cards:
       title: New BESCOM Monthly Bill Available
       content: >-
         **Account ID:** {{ state_attr('sensor.bescom_home_net_payable', 'account_id') }}
-        **Bill Period:** {{ state_attr('sensor.bescom_home_net_payable', 'bill_period') }}
-        **Amount Due:** ₹{{ states('sensor.bescom_home_net_payable') }}
+        **Bill Period:** {{ states('sensor.bescom_home_bill_period') }}
+        **Due Balance:** ₹{{ states('sensor.bescom_home_due_balance') }}
         **Due Date:** {{ states('sensor.bescom_home_due_date') }}
 
   - type: grid
@@ -185,10 +185,14 @@ cards:
     title: BESCOM Bill Breakdown
     show_header_toggle: false
     entities:
+      - entity: sensor.bescom_home_payment_status
+        name: Payment Status
       - entity: sensor.bescom_home_due_balance
         name: Due Balance
       - entity: sensor.bescom_home_current_demand
         name: Current Demand
+      - entity: sensor.bescom_home_bill_period
+        name: Bill Period
       - entity: sensor.bescom_home_meter_reading
         name: Present Meter Reading
       - entity: sensor.bescom_home_previous_meter_reading
@@ -224,15 +228,19 @@ views:
         title: All BESCOM Accounts
         show_header_toggle: false
         entities:
-          - entity: sensor.bescom_home_net_payable
-            name: Home · Net Payable
+          - entity: sensor.bescom_home_due_balance
+            name: Home · Due Balance
+          - entity: sensor.bescom_home_payment_status
+            name: Home · Payment Status
           - entity: sensor.bescom_home_consumption
             name: Home · Monthly Units
           - entity: sensor.bescom_home_due_date
             name: Home · Due Date
           - type: divider
-          - entity: sensor.bescom_office_net_payable
-            name: Office · Net Payable
+          - entity: sensor.bescom_office_due_balance
+            name: Office · Due Balance
+          - entity: sensor.bescom_office_payment_status
+            name: Office · Payment Status
           - entity: sensor.bescom_office_consumption
             name: Office · Monthly Units
           - entity: sensor.bescom_office_due_date
