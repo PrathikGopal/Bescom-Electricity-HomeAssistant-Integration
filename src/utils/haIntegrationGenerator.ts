@@ -1628,7 +1628,15 @@ refresh_bill:
     2
   );
 
-  const readmeMd = `# BESCOM Monthly Electricity Bill — Home Assistant Integration
+  const readmeMd = `<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="custom_components/bescom_bill/brand/dark_logo.png">
+    <source media="(prefers-color-scheme: light)" srcset="custom_components/bescom_bill/brand/logo.png">
+    <img alt="BESCOM Monthly Electricity Bill" src="custom_components/bescom_bill/brand/logo.png" width="360">
+  </picture>
+</p>
+
+# BESCOM Monthly Electricity Bill — Home Assistant Integration
 
 A multi-account Home Assistant custom integration for **BESCOM** (Bangalore Electricity Supply Company Limited). Install once and add one or more 10-digit BESCOM Account IDs directly from Home Assistant's **Add Integration** UI to track monthly bills, payment status, meter readings, and due dates—complete with local BESCOM brand icons and logos.
 
