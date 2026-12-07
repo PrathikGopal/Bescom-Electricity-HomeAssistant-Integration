@@ -55,7 +55,7 @@ BESCOM_HEADERS = {
     "appServiceKey": BESCOM_APP_SERVICE_KEY,
     "Origin": "https://www.bescom.co.in",
     "Referer": "https://www.bescom.co.in/",
-    "User-Agent": "Mozilla/5.0 (compatible; HomeAssistant-BESCOM/1.2.0)",
+    "User-Agent": "Mozilla/5.0 (compatible; HomeAssistant-BESCOM/2026.12.0)",
 }
 
 

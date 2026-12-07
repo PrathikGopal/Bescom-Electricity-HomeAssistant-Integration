@@ -8,7 +8,7 @@ A multi-account Home Assistant custom integration for **BESCOM** (Bangalore Elec
 - **Direct BESCOM Portal Polling**: Automatically fetches your latest bill amount, unpaid balance, due date, consumption (kWh), previous/present meter readings, and 12-month history directly from BESCOM using just your 10-digit Account ID—no login, captcha, or extra bridge required. Optional IMAP e-bill parsing, sidecar bridge, and `bescom_bill.push_bill` service pushes are also supported for itemized charge breakdowns.
 - **New Bill & Overdue Binary Sensors**: Automatically flips `binary_sensor.bescom_<account>_new_bill_available` to `on` when a new `bill_no` is detected, and monitors `due_date` for overdue alerts.
 - **Energy Dashboard Compatible**: Exposes `sensor.bescom_<account>_meter_reading` with `device_class: energy` and `state_class: total_increasing`.
-- **Full Itemized Attributes**: Exposes Fixed Charges, Energy Charges, FPPCA, P&G Surcharge, Tax (9%), Interest, True-Up Charges, Arrears, Recorded MD, and Power Factor.
+- **Consumer, Billing & Payment History**: Exposes Due Balance, Current Demand, Arrears, Days Until Due, Payment Status, Last Payment Amount/Date, Sanctioned Load, Tariff, RR Number, Meter Type, and Subdivision—plus 6-month bill & payment history in attributes. Optional itemized tariff sensors (`fixed_charges`, `energy_charges`, `recorded_md`, `power_factor`) appear automatically when provided via IMAP or `bescom_bill.push_bill`.
 
 ---
 
@@ -32,6 +32,15 @@ A multi-account Home Assistant custom integration for **BESCOM** (Bangalore Elec
        └── bescom_bill/
            ├── __init__.py
            ├── binary_sensor.py
+           ├── brand/
+           │   ├── dark_icon.png
+           │   ├── dark_icon@2x.png
+           │   ├── dark_logo.png
+           │   ├── dark_logo@2x.png
+           │   ├── icon.png
+           │   ├── icon@2x.png
+           │   ├── logo.png
+           │   └── logo@2x.png
            ├── config_flow.py
            ├── const.py
            ├── coordinator.py
@@ -42,7 +51,7 @@ A multi-account Home Assistant custom integration for **BESCOM** (Bangalore Elec
            └── translations/
                └── en.json
    ```
-3. **Restart Home Assistant** so the new integration is discovered.
+3. **Restart Home Assistant** so the new integration and local BESCOM brand icons/logos are discovered.
 
 ---
 
@@ -57,10 +66,10 @@ After restarting Home Assistant, configure your Account ID(s) through the UI:
    - **10-Digit BESCOM Account ID** *(required)*: Your 10-digit Account ID printed on your BESCOM bill.
    - **Account Nickname** *(recommended)*: Friendly label such as `Home` or `Office`. This namespaces your entities (e.g., `sensor.bescom_home_net_payable`). If left blank, the Account ID is used.
    - **RR Number / M.R Code / Tariff / Sanctioned Load**: Optional metadata from your bill.
-   - **Monthly Retrieval Method**:
-     - `BESCOM Portal + IMAP E-Bill Alert` *(recommended)*: Scans your configured IMAP inbox for BESCOM e-bill alerts matching your Account ID.
-     - `BESCOM Portal via Sidecar Bridge`: Queries a local Playwright/BBPS HTTP endpoint.
-     - `IMAP E-Bill Email Alerts Only`: Polls IMAP inbox only.
+   - **Bill Retrieval Method**:
+     - `BESCOM Portal Direct API + IMAP E-Bill Alert` *(recommended)*: Polls BESCOM's official portal APIs directly using your 10-digit Account ID and optionally merges itemized details from IMAP e-bill emails.
+     - `BESCOM Portal Direct API / Sidecar Bridge`: Polls BESCOM directly (or queries an optional local Playwright/BBPS HTTP endpoint if configured).
+     - `IMAP E-Bill Email Alerts Only`: Polls your IMAP inbox only.
      - `Webhook / Service Push Only`: Waits for external pushes via `bescom_bill.push_bill`.
 5. Click **Submit**.
 6. **To add more BESCOM Account IDs**, repeat steps 2–5 for each additional meter or property. You can adjust polling intervals or credentials anytime by clicking **Configure** on any entry.
@@ -100,7 +109,7 @@ For an account nicknamed `Home` (slug `bescom_home`), the integration creates:
 | `binary_sensor.bescom_home_new_bill_available` | `update` | `on` when an unpaid monthly bill is available |
 | `binary_sensor.bescom_home_bill_overdue` | `problem` | `on` if current date is past `due_date` while unpaid |
 
-*(Sensors without data from BESCOM—such as itemized `fixed_charges`, `energy_charges`, `recorded_md`, or `power_factor`—are automatically omitted unless provided via IMAP or `bescom_bill.push_bill`, preventing `Unknown` entities.)*
+*(Optional itemized sensors—`sensor.bescom_home_fixed_charges`, `sensor.bescom_home_energy_charges`, `sensor.bescom_home_recorded_md`, and `sensor.bescom_home_power_factor`—are created automatically only when those fields are supplied via IMAP or `bescom_bill.push_bill`, preventing `Unknown` entities.)*
 
 ### Services
 
@@ -244,8 +253,8 @@ Add these to your `automations.yaml` (or via **Settings → Automations & Scenes
       data:
         title: "New BESCOM Bill · Home"
         message: >-
-          Bill {{ state_attr('sensor.bescom_home_net_payable', 'bill_no') }} for
-          {{ states('sensor.bescom_home_consumption') }} kWh is ₹{{ states('sensor.bescom_home_net_payable') }}.
+          Bill {{ states('sensor.bescom_home_bill_number') }} ({{ states('sensor.bescom_home_bill_period') }})
+          for {{ states('sensor.bescom_home_consumption') }} kWh is ₹{{ states('sensor.bescom_home_due_balance') }}.
           Due on {{ states('sensor.bescom_home_due_date') }}.
         data:
           tag: bescom-bill-home
@@ -264,20 +273,39 @@ Add these to your `automations.yaml` (or via **Settings → Automations & Scenes
     - condition: state
       entity_id: binary_sensor.bescom_home_new_bill_available
       state: "on"
-    - condition: template
-      value_template: >-
-        {% set due = as_datetime(states('sensor.bescom_home_due_date')) %}
-        {{ due is not none and ((due.date() - now().date()).days == 3) }}
+    - condition: numeric_state
+      entity_id: sensor.bescom_home_days_until_due
+      below: 4
+      above: 0
   action:
     - service: notify.mobile_app_phone
       data:
-        title: "BESCOM Bill Due in 3 Days"
+        title: "BESCOM Bill Due in {{ states('sensor.bescom_home_days_until_due') }} Days"
         message: >-
-          ₹{{ states('sensor.bescom_home_net_payable') }} is due on
+          ₹{{ states('sensor.bescom_home_due_balance') }} is due on
           {{ states('sensor.bescom_home_due_date') }}.
 ```
 
-### 3. Overdue Bill Alert
+### 3. Payment Confirmation Alert When BESCOM Records Payment
+
+```yaml
+- id: bescom_bill_paid_confirmation
+  alias: "BESCOM (Home): Notify when bill payment is recorded"
+  trigger:
+    - platform: state
+      entity_id: sensor.bescom_home_payment_status
+      from: "Unpaid"
+      to: "Paid"
+  action:
+    - service: notify.mobile_app_phone
+      data:
+        title: "BESCOM Payment Confirmed · Home"
+        message: >-
+          Payment of ₹{{ states('sensor.bescom_home_last_payment_amount') }}
+          recorded on {{ states('sensor.bescom_home_last_payment_date') }}.
+```
+
+### 4. Overdue Bill Alert
 
 ```yaml
 - id: bescom_bill_overdue_alert
@@ -292,11 +320,11 @@ Add these to your `automations.yaml` (or via **Settings → Automations & Scenes
       data:
         title: "BESCOM Bill Overdue"
         message: >-
-          Your BESCOM Home bill of ₹{{ states('sensor.bescom_home_net_payable') }}
+          Your BESCOM Home balance of ₹{{ states('sensor.bescom_home_due_balance') }}
           was due on {{ states('sensor.bescom_home_due_date') }}.
 ```
 
-### 4. Push Bill via REST API (Webhook / Companion Script Example)
+### 5. Push Bill via REST API (Webhook / Companion Script Example)
 
 ```bash
 curl -X POST "http://homeassistant.local:8123/api/services/bescom_bill/push_bill" \
@@ -310,3 +338,10 @@ curl -X POST "http://homeassistant.local:8123/api/services/bescom_bill/push_bill
     "due_date": "2027-01-19"
   }'
 ```
+
+---
+
+## License
+
+This project is licensed under the **MIT License** — see the [LICENSE](LICENSE) file for details.
+

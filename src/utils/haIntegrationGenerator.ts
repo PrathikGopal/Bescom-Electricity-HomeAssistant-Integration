@@ -25,7 +25,7 @@ export function generateIntegrationFiles(): GeneratedFile[] {
       issue_tracker:
         'https://github.com/PrathikGopal/Bescom-Electricity-HomeAssistant-Integration/issues',
       requirements: ['beautifulsoup4>=4.12.0', 'cryptography>=41.0.0'],
-      version: '1.3.0',
+      version: '2026.12.0',
     },
     null,
     2
@@ -399,7 +399,7 @@ BESCOM_HEADERS = {
     "appServiceKey": BESCOM_APP_SERVICE_KEY,
     "Origin": "https://www.bescom.co.in",
     "Referer": "https://www.bescom.co.in/",
-    "User-Agent": "Mozilla/5.0 (compatible; HomeAssistant-BESCOM/1.2.0)",
+    "User-Agent": "Mozilla/5.0 (compatible; HomeAssistant-BESCOM/2026.12.0)",
 }
 
 
@@ -1630,28 +1630,28 @@ refresh_bill:
 
   const readmeMd = `# BESCOM Monthly Electricity Bill — Home Assistant Integration
 
-A multi-account Home Assistant custom integration for **BESCOM** (Bangalore Electricity Supply Company Limited). Install once and add one or more 10-digit BESCOM Account IDs directly from Home Assistant's **Add Integration** UI to track monthly bills, itemized tariff charges, meter readings, and payment due dates.
+A multi-account Home Assistant custom integration for **BESCOM** (Bangalore Electricity Supply Company Limited). Install once and add one or more 10-digit BESCOM Account IDs directly from Home Assistant's **Add Integration** UI to track monthly bills, payment status, meter readings, and due dates—complete with local BESCOM brand icons and logos.
 
 ## Installation
 
-### Option 1: Via HACS (Custom Repository)
+### Option 1: Via HACS (Custom Repository / Add from Link)
 
 1. Open **HACS** in Home Assistant.
-2. Click **Integrations** -> **⋮** (top-right menu) -> **Custom repositories**.
-3. Paste your GitHub repository URL, select **Integration** as the category, and click **Add**.
+2. In **HACS 2.x** (Marketplace UI), open **Browse** -> **Add from link** (top-right). *(In older HACS 1.x, open **Integrations** -> **⋮** -> **Custom repositories**.)*
+3. Paste your GitHub repository URL, set **Type / Category** to **Integration**, and click **Add**.
 4. Search for **BESCOM Monthly Electricity Bill** in HACS and click **Download**.
 5. **Restart Home Assistant** (\`Settings -> System -> Restart\`).
 
 ### Option 2: Manual Installation
 
-1. Unzip and copy \`custom_components/bescom_bill/\` into your Home Assistant \`/config/custom_components/\` folder.
-2. **Restart Home Assistant** so the integration is discovered.
+1. Unzip and copy \`custom_components/bescom_bill/\` (including the \`brand/\` icon/logo assets) into your Home Assistant \`/config/custom_components/\` folder.
+2. **Restart Home Assistant** so the integration and local BESCOM brand assets are discovered.
 
 ## Post-Install Setup (Single or Multiple Account IDs)
 
 1. Go to **Settings -> Devices & Services -> + Add Integration**.
 2. Search for **BESCOM Monthly Electricity Bill**.
-3. Enter your **10-digit BESCOM Account ID**, an optional **Account Nickname** (e.g. \`Home\`, \`Office\`), and your preferred retrieval method (IMAP e-bill parser, local sidecar bridge, or webhook push).
+3. Enter your **10-digit BESCOM Account ID**, an optional **Account Nickname** (e.g. \`Home\`, \`Office\`), and your preferred retrieval method (\`BESCOM Portal Direct API + IMAP E-Bill Alert\` is recommended and polls BESCOM automatically using only your Account ID).
 4. Click **Add Integration** again to add additional BESCOM Account IDs. Each account creates its own Home Assistant device and namespaced entities (e.g. \`sensor.bescom_home_net_payable\`, \`sensor.bescom_office_net_payable\`).
 
 ## Energy Dashboard Setup
@@ -1674,7 +1674,7 @@ cards:
       content: >-
         **Account ID:** {{ state_attr('sensor.bescom_home_net_payable', 'account_id') }}
         **Bill Period:** {{ state_attr('sensor.bescom_home_net_payable', 'bill_period') }}
-        **Amount Due:** ₹{{ states('sensor.bescom_home_net_payable') }}
+        **Amount Due:** ₹{{ states('sensor.bescom_home_due_balance') }}
         **Due Date:** {{ states('sensor.bescom_home_due_date') }}
 
   - type: grid
@@ -1716,6 +1716,8 @@ cards:
         name: Days Until Due
       - entity: sensor.bescom_home_last_payment_amount
         name: Last Payment Amount
+      - entity: sensor.bescom_home_last_payment_date
+        name: Last Payment Date
       - entity: sensor.bescom_home_sanctioned_load
         name: Sanctioned Load
       - type: button
@@ -1743,8 +1745,8 @@ cards:
       data:
         title: "New BESCOM Bill · Home"
         message: >-
-          Bill {{ state_attr('sensor.bescom_home_net_payable', 'bill_no') }} for
-          {{ states('sensor.bescom_home_consumption') }} kWh is ₹{{ states('sensor.bescom_home_net_payable') }}.
+          Bill {{ states('sensor.bescom_home_bill_number') }} ({{ states('sensor.bescom_home_bill_period') }})
+          for {{ states('sensor.bescom_home_consumption') }} kWh is ₹{{ states('sensor.bescom_home_due_balance') }}.
           Due on {{ states('sensor.bescom_home_due_date') }}.
 
 - id: bescom_bill_due_reminder
@@ -1756,18 +1758,37 @@ cards:
     - condition: state
       entity_id: binary_sensor.bescom_home_new_bill_available
       state: "on"
-    - condition: template
-      value_template: >-
-        {% set due = as_datetime(states('sensor.bescom_home_due_date')) %}
-        {{ due is not none and ((due.date() - now().date()).days == 3) }}
+    - condition: numeric_state
+      entity_id: sensor.bescom_home_days_until_due
+      below: 4
+      above: 0
   action:
     - service: notify.mobile_app_phone
       data:
-        title: "BESCOM Bill Due in 3 Days"
+        title: "BESCOM Bill Due in {{ states('sensor.bescom_home_days_until_due') }} Days"
         message: >-
-          ₹{{ states('sensor.bescom_home_net_payable') }} is due on
+          ₹{{ states('sensor.bescom_home_due_balance') }} is due on
           {{ states('sensor.bescom_home_due_date') }}.
+
+- id: bescom_bill_paid_confirmation
+  alias: "BESCOM (Home): Notify when bill payment is recorded"
+  trigger:
+    - platform: state
+      entity_id: sensor.bescom_home_payment_status
+      from: "Unpaid"
+      to: "Paid"
+  action:
+    - service: notify.mobile_app_phone
+      data:
+        title: "BESCOM Payment Confirmed · Home"
+        message: >-
+          Payment of ₹{{ states('sensor.bescom_home_last_payment_amount') }}
+          recorded on {{ states('sensor.bescom_home_last_payment_date') }}.
 \`\`\`
+
+## License
+
+Licensed under the **MIT License** — see \`LICENSE\` for details.
 `;
 
   return [
@@ -1976,17 +1997,32 @@ export function generateAutomationsYaml(accounts: BescomAccountEntry[]): string 
     - condition: state
       entity_id: binary_sensor.${slug}_new_bill_available
       state: "on"
-    - condition: template
-      value_template: >-
-        {% set due = as_datetime(states('sensor.${slug}_due_date')) %}
-        {{ due is not none and ((due.date() - now().date()).days == ${config.dueReminderDays}) }}
+    - condition: numeric_state
+      entity_id: sensor.${slug}_days_until_due
+      below: ${config.dueReminderDays + 1}
+      above: 0
   action:
     - service: notify.mobile_app_phone
       data:
-        title: "BESCOM ${label} Due in ${config.dueReminderDays} Days"
+        title: "BESCOM ${label} Due in {{ states('sensor.${slug}_days_until_due') }} Days"
         message: >-
-          ₹{{ states('sensor.${slug}_net_payable') }} is due on {{ states('sensor.${slug}_due_date') }}
-          for Account ${config.accountId}.`;
+          ₹{{ states('sensor.${slug}_due_balance') }} is due on {{ states('sensor.${slug}_due_date') }}
+          for Account ${config.accountId}.
+
+- id: bescom_paid_confirmation_${slug}
+  alias: "BESCOM (${label}): Notify when payment is recorded"
+  trigger:
+    - platform: state
+      entity_id: sensor.${slug}_payment_status
+      from: "Unpaid"
+      to: "Paid"
+  action:
+    - service: notify.mobile_app_phone
+      data:
+        title: "BESCOM Payment Confirmed · ${label}"
+        message: >-
+          Payment of ₹{{ states('sensor.${slug}_last_payment_amount') }}
+          recorded on {{ states('sensor.${slug}_last_payment_date') }} for Account ${config.accountId}.`;
     })
     .join('\n\n');
 }
