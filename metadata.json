@@ -1,0 +1,6 @@
+{
+  "name": "BESCOM Home Assistant Integration",
+  "description": "Custom Home Assistant integration builder, live entity inspector, and monthly bill tracker for BESCOM electricity accounts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

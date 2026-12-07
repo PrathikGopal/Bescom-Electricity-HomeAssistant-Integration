@@ -1,0 +1,1266 @@
+import {
+  BescomAccountEntry,
+  getAccountEntitySlug,
+} from './bescomBill';
+
+export interface GeneratedFile {
+  path: string;
+  label: string;
+  language: 'python' | 'json' | 'yaml' | 'markdown';
+  description: string;
+  content: string;
+}
+
+export function generateIntegrationFiles(): GeneratedFile[] {
+  const manifestJson = JSON.stringify(
+    {
+      domain: 'bescom_bill',
+      name: 'BESCOM Monthly Electricity Bill',
+      codeowners: ['@bescom-ha'],
+      config_flow: true,
+      documentation: 'https://github.com/bescom-ha/bescom_bill',
+      integration_type: 'service',
+      iot_class: 'cloud_polling',
+      requirements: ['beautifulsoup4>=4.12.0'],
+      version: '1.1.0',
+    },
+    null,
+    2
+  );
+
+  const constPy = `"""Constants for the BESCOM Monthly Electricity Bill integration."""
+
+from __future__ import annotations
+
+DOMAIN = "bescom_bill"
+PLATFORMS = ["sensor", "binary_sensor"]
+
+CONF_ACCOUNT_ID = "account_id"
+CONF_ACCOUNT_LABEL = "account_label"
+CONF_RR_NUMBER = "rr_number"
+CONF_MR_CODE = "mr_code"
+CONF_TARIFF = "tariff"
+CONF_SANCTIONED_LOAD_KW = "sanctioned_load_kw"
+CONF_GRUHA_JYOTHI_AVG = "gruha_jyothi_average"
+CONF_BILLING_CYCLE_DAY = "billing_cycle_day"
+CONF_POLL_INTERVAL_HOURS = "poll_interval_hours"
+CONF_POLLING_SOURCE = "polling_source"
+CONF_BRIDGE_URL = "bridge_url"
+CONF_PORTAL_USERNAME = "portal_username"
+CONF_PORTAL_PASSWORD = "portal_password"
+CONF_IMAP_HOST = "imap_host"
+CONF_IMAP_USERNAME = "imap_username"
+CONF_IMAP_PASSWORD = "imap_password"
+
+DEFAULT_TARIFF = "LT1"
+DEFAULT_SANCTIONED_LOAD_KW = 5.0
+DEFAULT_GRUHA_JYOTHI_AVG = 0.0
+DEFAULT_BILLING_CYCLE_DAY = 5
+DEFAULT_POLL_INTERVAL_HOURS = 6
+DEFAULT_POLLING_SOURCE = "portal_and_imap"
+DEFAULT_IMAP_HOST = "imap.gmail.com"
+
+STORAGE_KEY = f"{DOMAIN}_bills"
+STORAGE_VERSION = 1
+
+SERVICE_PUSH_BILL = "push_bill"
+SERVICE_MARK_PAID = "mark_paid"
+SERVICE_REFRESH_BILL = "refresh_bill"
+`;
+
+  const initPy = `"""The BESCOM Monthly Electricity Bill integration (multi-account)."""
+
+from __future__ import annotations
+
+import logging
+import voluptuous as vol
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.helpers import config_validation as cv
+
+from .const import (
+    DOMAIN,
+    PLATFORMS,
+    SERVICE_MARK_PAID,
+    SERVICE_PUSH_BILL,
+    SERVICE_REFRESH_BILL,
+)
+from .coordinator import BescomDataUpdateCoordinator
+
+_LOGGER = logging.getLogger(__name__)
+
+PUSH_BILL_SCHEMA = vol.Schema(
+    {
+        vol.Required("account_id"): cv.string,
+        vol.Required("bill_no"): cv.string,
+        vol.Required("net_payable"): vol.Coerce(float),
+        vol.Optional("consumption_units"): vol.Coerce(int),
+        vol.Optional("prev_reading"): vol.Coerce(int),
+        vol.Optional("pres_reading"): vol.Coerce(int),
+        vol.Optional("reading_date"): cv.string,
+        vol.Optional("due_date"): cv.string,
+        vol.Optional("bill_period"): cv.string,
+        vol.Optional("fixed_charges"): vol.Coerce(float),
+        vol.Optional("energy_charges"): vol.Coerce(float),
+        vol.Optional("fppca_charges"): vol.Coerce(float),
+        vol.Optional("pg_surcharge"): vol.Coerce(float),
+        vol.Optional("tax_amount"): vol.Coerce(float),
+        vol.Optional("recorded_md_kw"): vol.Coerce(float),
+        vol.Optional("power_factor"): vol.Coerce(float),
+        vol.Optional("status", default="unpaid"): cv.string,
+    }
+)
+
+ACCOUNT_FILTER_SCHEMA = vol.Schema(
+    {
+        vol.Optional("account_id"): cv.string,
+    }
+)
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Set up a single BESCOM Account ID config entry."""
+    coordinator = BescomDataUpdateCoordinator(hass, entry)
+    await coordinator.async_initialize()
+    await coordinator.async_config_entry_first_refresh()
+
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    async def handle_push_bill(call: ServiceCall) -> None:
+        account_id = str(call.data["account_id"]).strip()
+        for coord in hass.data.get(DOMAIN, {}).values():
+            if coord.account_id == account_id:
+                await coord.async_ingest_bill(dict(call.data), source="service")
+                return
+        _LOGGER.warning("No configured BESCOM entry matches account_id %s", account_id)
+
+    async def handle_mark_paid(call: ServiceCall) -> None:
+        account_id = call.data.get("account_id")
+        for coord in hass.data.get(DOMAIN, {}).values():
+            if not account_id or coord.account_id == str(account_id).strip():
+                await coord.async_mark_paid()
+
+    async def handle_refresh_bill(call: ServiceCall) -> None:
+        account_id = call.data.get("account_id")
+        for coord in hass.data.get(DOMAIN, {}).values():
+            if not account_id or coord.account_id == str(account_id).strip():
+                await coord.async_request_refresh()
+
+    if not hass.services.has_service(DOMAIN, SERVICE_PUSH_BILL):
+        hass.services.async_register(
+            DOMAIN, SERVICE_PUSH_BILL, handle_push_bill, schema=PUSH_BILL_SCHEMA
+        )
+        hass.services.async_register(
+            DOMAIN, SERVICE_MARK_PAID, handle_mark_paid, schema=ACCOUNT_FILTER_SCHEMA
+        )
+        hass.services.async_register(
+            DOMAIN, SERVICE_REFRESH_BILL, handle_refresh_bill, schema=ACCOUNT_FILTER_SCHEMA
+        )
+
+    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+    return True
+
+
+async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Reload config entry when user updates options."""
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Unload a BESCOM Account ID config entry."""
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unload_ok:
+        hass.data[DOMAIN].pop(entry.entry_id, None)
+        if not hass.data[DOMAIN]:
+            hass.services.async_remove(DOMAIN, SERVICE_PUSH_BILL)
+            hass.services.async_remove(DOMAIN, SERVICE_MARK_PAID)
+            hass.services.async_remove(DOMAIN, SERVICE_REFRESH_BILL)
+    return unload_ok
+`;
+
+  const configFlowPy = `"""Config flow for BESCOM Monthly Electricity Bill (supports multiple accounts)."""
+
+from __future__ import annotations
+
+from typing import Any
+import voluptuous as vol
+
+from homeassistant import config_entries
+from homeassistant.core import callback
+from homeassistant.data_entry_flow import FlowResult
+
+from .const import (
+    CONF_ACCOUNT_ID,
+    CONF_ACCOUNT_LABEL,
+    CONF_BILLING_CYCLE_DAY,
+    CONF_BRIDGE_URL,
+    CONF_GRUHA_JYOTHI_AVG,
+    CONF_IMAP_HOST,
+    CONF_IMAP_PASSWORD,
+    CONF_IMAP_USERNAME,
+    CONF_MR_CODE,
+    CONF_POLL_INTERVAL_HOURS,
+    CONF_POLLING_SOURCE,
+    CONF_PORTAL_PASSWORD,
+    CONF_PORTAL_USERNAME,
+    CONF_RR_NUMBER,
+    CONF_SANCTIONED_LOAD_KW,
+    CONF_TARIFF,
+    DEFAULT_BILLING_CYCLE_DAY,
+    DEFAULT_GRUHA_JYOTHI_AVG,
+    DEFAULT_IMAP_HOST,
+    DEFAULT_POLL_INTERVAL_HOURS,
+    DEFAULT_POLLING_SOURCE,
+    DEFAULT_SANCTIONED_LOAD_KW,
+    DEFAULT_TARIFF,
+    DOMAIN,
+)
+
+POLLING_SOURCES = {
+    "portal_and_imap": "BESCOM Portal + IMAP E-Bill Alert",
+    "portal_playwright": "BESCOM Portal via Sidecar Bridge",
+    "imap_only": "IMAP E-Bill Email Alerts Only",
+    "webhook_push": "Webhook / Service Push Only",
+}
+
+
+class BescomBillConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
+    """Handle post-install Add Integration flow for each BESCOM Account ID."""
+
+    VERSION = 1
+
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            account_id = user_input[CONF_ACCOUNT_ID].strip()
+            if not account_id.isdigit() or len(account_id) != 10:
+                errors[CONF_ACCOUNT_ID] = "invalid_account_id"
+            else:
+                await self.async_set_unique_id(f"bescom_{account_id}")
+                self._abort_if_unique_id_configured()
+
+                label = user_input.get(CONF_ACCOUNT_LABEL, "").strip()
+                entry_title = (
+                    f"BESCOM {label} ({account_id})" if label else f"BESCOM {account_id}"
+                )
+                return self.async_create_entry(title=entry_title, data=user_input)
+
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_ACCOUNT_ID): str,
+                vol.Optional(CONF_ACCOUNT_LABEL, default=""): str,
+                vol.Optional(CONF_RR_NUMBER, default=""): str,
+                vol.Optional(CONF_MR_CODE, default=""): str,
+                vol.Optional(CONF_TARIFF, default=DEFAULT_TARIFF): str,
+                vol.Optional(
+                    CONF_SANCTIONED_LOAD_KW, default=DEFAULT_SANCTIONED_LOAD_KW
+                ): vol.Coerce(float),
+                vol.Optional(
+                    CONF_GRUHA_JYOTHI_AVG, default=DEFAULT_GRUHA_JYOTHI_AVG
+                ): vol.Coerce(float),
+                vol.Required(
+                    CONF_BILLING_CYCLE_DAY, default=DEFAULT_BILLING_CYCLE_DAY
+                ): vol.All(vol.Coerce(int), vol.Range(min=1, max=28)),
+                vol.Required(
+                    CONF_POLL_INTERVAL_HOURS, default=DEFAULT_POLL_INTERVAL_HOURS
+                ): vol.All(vol.Coerce(int), vol.Range(min=1, max=24)),
+                vol.Required(
+                    CONF_POLLING_SOURCE, default=DEFAULT_POLLING_SOURCE
+                ): vol.In(POLLING_SOURCES),
+                vol.Optional(CONF_BRIDGE_URL, default=""): str,
+                vol.Optional(CONF_PORTAL_USERNAME, default=""): str,
+                vol.Optional(CONF_PORTAL_PASSWORD, default=""): str,
+                vol.Optional(CONF_IMAP_HOST, default=DEFAULT_IMAP_HOST): str,
+                vol.Optional(CONF_IMAP_USERNAME, default=""): str,
+                vol.Optional(CONF_IMAP_PASSWORD, default=""): str,
+            }
+        )
+
+        return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(
+        config_entry: config_entries.ConfigEntry,
+    ) -> BescomOptionsFlow:
+        return BescomOptionsFlow(config_entry)
+
+
+class BescomOptionsFlow(config_entries.OptionsFlow):
+    """Per-account options flow for updating polling and credentials."""
+
+    def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
+        self._config_entry = config_entry
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        if user_input is not None:
+            return self.async_create_entry(title="", data=user_input)
+
+        current = {**self._config_entry.data, **self._config_entry.options}
+        schema = vol.Schema(
+            {
+                vol.Required(
+                    CONF_POLL_INTERVAL_HOURS,
+                    default=current.get(CONF_POLL_INTERVAL_HOURS, DEFAULT_POLL_INTERVAL_HOURS),
+                ): vol.All(vol.Coerce(int), vol.Range(min=1, max=24)),
+                vol.Required(
+                    CONF_BILLING_CYCLE_DAY,
+                    default=current.get(CONF_BILLING_CYCLE_DAY, DEFAULT_BILLING_CYCLE_DAY),
+                ): vol.All(vol.Coerce(int), vol.Range(min=1, max=28)),
+                vol.Required(
+                    CONF_POLLING_SOURCE,
+                    default=current.get(CONF_POLLING_SOURCE, DEFAULT_POLLING_SOURCE),
+                ): vol.In(POLLING_SOURCES),
+                vol.Optional(
+                    CONF_BRIDGE_URL,
+                    default=current.get(CONF_BRIDGE_URL, ""),
+                ): str,
+                vol.Optional(
+                    CONF_IMAP_HOST,
+                    default=current.get(CONF_IMAP_HOST, DEFAULT_IMAP_HOST),
+                ): str,
+                vol.Optional(
+                    CONF_IMAP_USERNAME,
+                    default=current.get(CONF_IMAP_USERNAME, ""),
+                ): str,
+                vol.Optional(
+                    CONF_IMAP_PASSWORD,
+                    default=current.get(CONF_IMAP_PASSWORD, ""),
+                ): str,
+            }
+        )
+        return self.async_show_form(step_id="init", data_schema=schema)
+`;
+
+  const coordinatorPy = `"""DataUpdateCoordinator for BESCOM Monthly Electricity Bill."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+import email
+import imaplib
+import logging
+import re
+from typing import Any
+
+import aiohttp
+from bs4 import BeautifulSoup
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.storage import Store
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+
+from .const import (
+    CONF_ACCOUNT_ID,
+    CONF_ACCOUNT_LABEL,
+    CONF_BILLING_CYCLE_DAY,
+    CONF_BRIDGE_URL,
+    CONF_IMAP_HOST,
+    CONF_IMAP_PASSWORD,
+    CONF_IMAP_USERNAME,
+    CONF_POLL_INTERVAL_HOURS,
+    CONF_POLLING_SOURCE,
+    CONF_RR_NUMBER,
+    DEFAULT_BILLING_CYCLE_DAY,
+    DEFAULT_IMAP_HOST,
+    DEFAULT_POLL_INTERVAL_HOURS,
+    DEFAULT_POLLING_SOURCE,
+    DOMAIN,
+    STORAGE_KEY,
+    STORAGE_VERSION,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+BESCOM_PORTAL_URL = "https://www.bescom.co.in/bescom/main/online-services"
+
+
+class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+    """Per-account coordinator polling BESCOM portal, IMAP alerts, or service pushes."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        self.entry = entry
+        cfg = {**entry.data, **entry.options}
+        self.account_id: str = str(cfg[CONF_ACCOUNT_ID]).strip()
+        self.account_label: str = str(cfg.get(CONF_ACCOUNT_LABEL, "")).strip()
+        self.rr_number: str = str(cfg.get(CONF_RR_NUMBER, "")).strip()
+        self.billing_cycle_day: int = int(
+            cfg.get(CONF_BILLING_CYCLE_DAY, DEFAULT_BILLING_CYCLE_DAY)
+        )
+        self.polling_source: str = str(
+            cfg.get(CONF_POLLING_SOURCE, DEFAULT_POLLING_SOURCE)
+        )
+        self.bridge_url: str = str(cfg.get(CONF_BRIDGE_URL, "")).strip()
+        self.imap_host: str = str(cfg.get(CONF_IMAP_HOST, DEFAULT_IMAP_HOST)).strip()
+        self.imap_username: str = str(cfg.get(CONF_IMAP_USERNAME, "")).strip()
+        self.imap_password: str = str(cfg.get(CONF_IMAP_PASSWORD, ""))
+
+        interval_hours = int(
+            cfg.get(CONF_POLL_INTERVAL_HOURS, DEFAULT_POLL_INTERVAL_HOURS)
+        )
+        self._store = Store(hass, STORAGE_VERSION, f"{STORAGE_KEY}_{self.account_id}")
+        self._state: dict[str, Any] = {
+            "latest_bill": None,
+            "known_bill_nos": [],
+            "new_bill_available": False,
+            "last_checked": None,
+            "last_source": None,
+        }
+
+        super().__init__(
+            hass,
+            _LOGGER,
+            name=f"{DOMAIN}_{self.account_id}",
+            update_interval=timedelta(hours=interval_hours),
+        )
+
+    async def async_initialize(self) -> None:
+        """Load persisted bill state for this specific Account ID."""
+        stored = await self._store.async_load()
+        if stored and isinstance(stored, dict) and "known_bill_nos" in stored:
+            self._state = stored
+
+    async def _async_save(self) -> None:
+        await self._store.async_save(self._state)
+
+    async def async_ingest_bill(
+        self, bill_payload: dict[str, Any], source: str = "service"
+    ) -> None:
+        """Store a newly fetched or pushed BESCOM bill for this Account ID."""
+        prev = self._state.get("latest_bill") or {}
+        merged = {**prev, **bill_payload}
+        bill_no = str(merged.get("bill_no", "")).strip()
+
+        if bill_no and bill_no not in self._state["known_bill_nos"]:
+            self._state["known_bill_nos"].append(bill_no)
+            self._state["new_bill_available"] = merged.get("status", "unpaid") != "paid"
+        elif merged.get("status") == "paid":
+            self._state["new_bill_available"] = False
+
+        self._state["latest_bill"] = merged
+        self._state["last_checked"] = datetime.now().isoformat(timespec="seconds")
+        self._state["last_source"] = source
+        await self._async_save()
+        self.async_set_updated_data(dict(self._state))
+
+    async def async_mark_paid(self) -> None:
+        """Mark the latest bill for this Account ID as paid."""
+        if self._state.get("latest_bill"):
+            self._state["latest_bill"]["status"] = "paid"
+        self._state["new_bill_available"] = False
+        await self._async_save()
+        self.async_set_updated_data(dict(self._state))
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        """Poll BESCOM bill availability for this Account ID."""
+        self._state["last_checked"] = datetime.now().isoformat(timespec="seconds")
+
+        if self.polling_source == "webhook_push":
+            await self._async_save()
+            return dict(self._state)
+
+        fetched: dict[str, Any] | None = None
+
+        if self.polling_source in ("portal_playwright", "portal_and_imap") and self.bridge_url:
+            fetched = await self._fetch_from_bridge()
+
+        if (
+            fetched is None
+            and self.polling_source in ("imap_only", "portal_and_imap")
+            and self.imap_username
+            and self.imap_password
+        ):
+            fetched = await self.hass.async_add_executor_job(self._fetch_from_imap_sync)
+
+        if fetched is None and self.polling_source in ("portal_playwright", "portal_and_imap"):
+            await self._probe_bescom_portal()
+
+        if fetched:
+            await self.async_ingest_bill(fetched, source=self.polling_source)
+
+        await self._async_save()
+        return dict(self._state)
+
+    async def _fetch_from_bridge(self) -> dict[str, Any] | None:
+        """Query optional local BESCOM portal Playwright/BBPS bridge."""
+        session = async_get_clientsession(self.hass)
+        try:
+            async with session.post(
+                self.bridge_url,
+                json={"account_id": self.account_id, "rr_number": self.rr_number},
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                if resp.status == 200:
+                    payload = await resp.json()
+                    if payload and payload.get("bill_no"):
+                        return payload
+        except (aiohttp.ClientError, TimeoutError) as err:
+            _LOGGER.debug("BESCOM bridge unreachable (%s): %s", self.bridge_url, err)
+        return None
+
+    async def _probe_bescom_portal(self) -> None:
+        """Verify BESCOM online services portal reachability."""
+        session = async_get_clientsession(self.hass)
+        try:
+            async with session.get(
+                BESCOM_PORTAL_URL, timeout=aiohttp.ClientTimeout(total=15)
+            ) as resp:
+                if resp.status >= 500:
+                    raise UpdateFailed(f"BESCOM portal returned HTTP {resp.status}")
+        except (aiohttp.ClientError, TimeoutError) as err:
+            _LOGGER.debug("BESCOM portal probe skipped: %s", err)
+
+    def _fetch_from_imap_sync(self) -> dict[str, Any] | None:
+        """Scan IMAP inbox for BESCOM e-bill emails referencing this account_id."""
+        mail: imaplib.IMAP4_SSL | None = None
+        try:
+            mail = imaplib.IMAP4_SSL(self.imap_host)
+            mail.login(self.imap_username, self.imap_password)
+            mail.select("INBOX")
+            status, messages = mail.search(None, f'(BODY "{self.account_id}")')
+            if status != "OK" or not messages or not messages[0]:
+                return None
+
+            latest_msg_id = messages[0].split()[-1]
+            _, msg_data = mail.fetch(latest_msg_id, "(RFC822)")
+            raw_bytes = msg_data[0][1]
+            if not isinstance(raw_bytes, (bytes, bytearray)):
+                return None
+
+            msg = email.message_from_bytes(raw_bytes)
+            body_text = ""
+            if msg.is_multipart():
+                for part in msg.walk():
+                    ctype = part.get_content_type()
+                    if ctype in ("text/plain", "text/html"):
+                        payload = part.get_payload(decode=True)
+                        if payload:
+                            text = payload.decode("utf-8", errors="ignore")
+                            if ctype == "text/html":
+                                text = BeautifulSoup(text, "html.parser").get_text(" ")
+                            body_text += " " + text
+            else:
+                payload = msg.get_payload(decode=True)
+                if payload:
+                    body_text = payload.decode("utf-8", errors="ignore")
+
+            return parse_bescom_ebill_text(body_text, self.account_id)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("IMAP BESCOM e-bill scan failed for %s: %s", self.account_id, err)
+            return None
+        finally:
+            if mail is not None:
+                try:
+                    mail.logout()
+                except Exception:  # noqa: BLE001
+                    pass
+
+
+def parse_bescom_ebill_text(text: str, account_id: str) -> dict[str, Any] | None:
+    """Extract BESCOM bill fields from e-bill email text for a specific Account ID."""
+    if account_id not in text:
+        return None
+
+    bill_no_match = re.search(r"Bill\\s*No\\s*[:#-]?\\s*([A-Z0-9]{10,20})", text, re.I)
+    payable_match = re.search(
+        r"(?:Net\\s*Payable|Bill\\s*Amount)\\s*[:Rs.\\s₹]*([0-9,]+(?:\\.[0-9]{1,2})?)",
+        text,
+        re.I,
+    )
+    due_match = re.search(
+        r"Due\\s*Date\\s*[:#-]?\\s*(\\d{2}[/-]\\d{2}[/-]\\d{4})", text, re.I
+    )
+    units_match = re.search(
+        r"Consumption\\s*(?:\\(Units\\))?\\s*[:#-]?\\s*(\\d+)", text, re.I
+    )
+
+    if not bill_no_match or not payable_match:
+        return None
+
+    net_payable = float(payable_match.group(1).replace(",", ""))
+    result: dict[str, Any] = {
+        "bill_no": bill_no_match.group(1).strip(),
+        "net_payable": net_payable,
+        "status": "unpaid",
+    }
+    if due_match:
+        raw_due = due_match.group(1).replace("-", "/")
+        day, month, year = raw_due.split("/")
+        result["due_date"] = f"{year}-{month}-{day}"
+    if units_match:
+        result["consumption_units"] = int(units_match.group(1))
+    return result
+`;
+
+  const sensorPy = `"""Sensor platform for BESCOM Monthly Electricity Bill."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+from typing import Any, Callable
+
+from homeassistant.components.sensor import (
+    SensorDeviceClass,
+    SensorEntity,
+    SensorEntityDescription,
+    SensorStateClass,
+)
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import UnitOfEnergy, UnitOfPower
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+
+from .const import CONF_RR_NUMBER, CONF_TARIFF, DOMAIN
+from .coordinator import BescomDataUpdateCoordinator
+
+
+@dataclass(frozen=True, kw_only=True)
+class BescomSensorDescription(SensorEntityDescription):
+    """Describes a BESCOM bill sensor."""
+
+    value_fn: Callable[[dict[str, Any]], Any]
+    attr_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+
+
+def _parse_iso_date(value: str | None) -> date | None:
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+SENSORS: tuple[BescomSensorDescription, ...] = (
+    BescomSensorDescription(
+        key="net_payable",
+        name="Net Payable",
+        icon="mdi:currency-inr",
+        device_class=SensorDeviceClass.MONETARY,
+        state_class=SensorStateClass.TOTAL,
+        native_unit_of_measurement="INR",
+        value_fn=lambda bill: float(bill["net_payable"]) if "net_payable" in bill else None,
+        attr_fn=lambda bill: {
+            "bill_no": bill.get("bill_no"),
+            "bill_period": bill.get("bill_period"),
+            "due_date": bill.get("due_date"),
+            "fixed_charges": bill.get("fixed_charges"),
+            "energy_charges": bill.get("energy_charges"),
+            "fppca_charges": bill.get("fppca_charges"),
+            "pg_surcharge": bill.get("pg_surcharge"),
+            "tax_amount": bill.get("tax_amount"),
+            "interest": bill.get("interest"),
+            "true_up_ec": bill.get("true_up_ec"),
+            "true_up_tax": bill.get("true_up_tax"),
+            "arrears": bill.get("arrears"),
+            "payment_status": bill.get("status"),
+        },
+    ),
+    BescomSensorDescription(
+        key="consumption",
+        name="Monthly Consumption",
+        icon="mdi:flash",
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        value_fn=lambda bill: (
+            int(bill["consumption_units"]) if "consumption_units" in bill else None
+        ),
+        attr_fn=lambda bill: {
+            "previous_reading": bill.get("prev_reading"),
+            "present_reading": bill.get("pres_reading"),
+            "constant": bill.get("constant"),
+        },
+    ),
+    BescomSensorDescription(
+        key="meter_reading",
+        name="Meter Reading",
+        icon="mdi:counter",
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        value_fn=lambda bill: int(bill["pres_reading"]) if "pres_reading" in bill else None,
+        attr_fn=lambda bill: {"reading_date": bill.get("reading_date")},
+    ),
+    BescomSensorDescription(
+        key="due_date",
+        name="Due Date",
+        icon="mdi:calendar-clock",
+        device_class=SensorDeviceClass.DATE,
+        value_fn=lambda bill: _parse_iso_date(bill.get("due_date")),
+    ),
+    BescomSensorDescription(
+        key="fixed_charges",
+        name="Fixed Charges",
+        icon="mdi:transmission-tower",
+        device_class=SensorDeviceClass.MONETARY,
+        native_unit_of_measurement="INR",
+        value_fn=lambda bill: (
+            float(bill["fixed_charges"]) if "fixed_charges" in bill else None
+        ),
+    ),
+    BescomSensorDescription(
+        key="energy_charges",
+        name="Energy Charges",
+        icon="mdi:lightning-bolt-outline",
+        device_class=SensorDeviceClass.MONETARY,
+        native_unit_of_measurement="INR",
+        value_fn=lambda bill: (
+            float(bill["energy_charges"]) if "energy_charges" in bill else None
+        ),
+    ),
+    BescomSensorDescription(
+        key="recorded_md",
+        name="Recorded Max Demand",
+        icon="mdi:gauge",
+        device_class=SensorDeviceClass.POWER,
+        native_unit_of_measurement=UnitOfPower.KILO_WATT,
+        value_fn=lambda bill: (
+            float(bill["recorded_md_kw"]) if "recorded_md_kw" in bill else None
+        ),
+    ),
+    BescomSensorDescription(
+        key="power_factor",
+        name="Power Factor",
+        icon="mdi:sine-wave",
+        device_class=SensorDeviceClass.POWER_FACTOR,
+        value_fn=lambda bill: (
+            float(bill["power_factor"]) if "power_factor" in bill else None
+        ),
+    ),
+)
+
+
+def build_device_info(
+    coordinator: BescomDataUpdateCoordinator, entry: ConfigEntry
+) -> DeviceInfo:
+    """Build per-account Home Assistant device metadata."""
+    device_name = (
+        f"BESCOM {coordinator.account_label}"
+        if coordinator.account_label
+        else f"BESCOM {coordinator.account_id}"
+    )
+    rr = entry.data.get(CONF_RR_NUMBER, "")
+    tariff = entry.data.get(CONF_TARIFF, "LT1")
+    model = f"Tariff {tariff} · RR {rr}" if rr else f"Tariff {tariff}"
+    return DeviceInfo(
+        identifiers={(DOMAIN, coordinator.account_id)},
+        name=device_name,
+        manufacturer="BESCOM Bengaluru",
+        model=model,
+        entry_type=DeviceEntryType.SERVICE,
+    )
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+) -> None:
+    """Set up BESCOM sensors for a configured Account ID."""
+    coordinator: BescomDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
+    async_add_entities(
+        BescomBillSensor(coordinator, entry, description) for description in SENSORS
+    )
+
+
+class BescomBillSensor(CoordinatorEntity[BescomDataUpdateCoordinator], SensorEntity):
+    """Represents a BESCOM electricity bill metric for one Account ID."""
+
+    entity_description: BescomSensorDescription
+    _attr_has_entity_name = True
+
+    def __init__(
+        self,
+        coordinator: BescomDataUpdateCoordinator,
+        entry: ConfigEntry,
+        description: BescomSensorDescription,
+    ) -> None:
+        super().__init__(coordinator)
+        self.entity_description = description
+        self._attr_unique_id = f"bescom_{coordinator.account_id}_{description.key}"
+        self._attr_device_info = build_device_info(coordinator, entry)
+
+    @property
+    def native_value(self) -> Any:
+        bill = self.coordinator.data.get("latest_bill")
+        if not bill:
+            return None
+        return self.entity_description.value_fn(bill)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        attrs: dict[str, Any] = {
+            "account_id": self.coordinator.account_id,
+            "rr_number": self.coordinator.rr_number or None,
+            "last_checked": self.coordinator.data.get("last_checked"),
+        }
+        bill = self.coordinator.data.get("latest_bill")
+        if bill and self.entity_description.attr_fn:
+            attrs.update(self.entity_description.attr_fn(bill))
+        return attrs
+`;
+
+  const binarySensorPy = `"""Binary sensor platform for BESCOM Monthly Electricity Bill."""
+
+from __future__ import annotations
+
+from datetime import date
+from typing import Any
+
+from homeassistant.components.binary_sensor import (
+    BinarySensorDeviceClass,
+    BinarySensorEntity,
+)
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+
+from .const import DOMAIN
+from .coordinator import BescomDataUpdateCoordinator
+from .sensor import build_device_info
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+) -> None:
+    """Set up BESCOM binary sensors for a configured Account ID."""
+    coordinator: BescomDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
+    async_add_entities(
+        [
+            BescomNewBillAvailableBinarySensor(coordinator, entry),
+            BescomBillOverdueBinarySensor(coordinator, entry),
+        ]
+    )
+
+
+class BescomNewBillAvailableBinarySensor(
+    CoordinatorEntity[BescomDataUpdateCoordinator], BinarySensorEntity
+):
+    """Indicates when a new monthly BESCOM bill is available and unpaid."""
+
+    _attr_has_entity_name = True
+    _attr_name = "New Bill Available"
+    _attr_device_class = BinarySensorDeviceClass.UPDATE
+    _attr_icon = "mdi:file-document-alert-outline"
+
+    def __init__(self, coordinator: BescomDataUpdateCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"bescom_{coordinator.account_id}_new_bill_available"
+        self._attr_device_info = build_device_info(coordinator, entry)
+
+    @property
+    def is_on(self) -> bool:
+        return bool(self.coordinator.data.get("new_bill_available", False))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        bill = self.coordinator.data.get("latest_bill") or {}
+        return {
+            "account_id": self.coordinator.account_id,
+            "bill_no": bill.get("bill_no"),
+            "bill_period": bill.get("bill_period"),
+            "net_payable": bill.get("net_payable"),
+            "due_date": bill.get("due_date"),
+        }
+
+
+class BescomBillOverdueBinarySensor(
+    CoordinatorEntity[BescomDataUpdateCoordinator], BinarySensorEntity
+):
+    """Indicates when the latest unpaid BESCOM bill is past its due date."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Bill Overdue"
+    _attr_device_class = BinarySensorDeviceClass.PROBLEM
+    _attr_icon = "mdi:alert-circle-outline"
+
+    def __init__(self, coordinator: BescomDataUpdateCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"bescom_{coordinator.account_id}_bill_overdue"
+        self._attr_device_info = build_device_info(coordinator, entry)
+
+    @property
+    def is_on(self) -> bool:
+        bill = self.coordinator.data.get("latest_bill")
+        if not bill or bill.get("status") == "paid":
+            return False
+        due_str = bill.get("due_date")
+        if not due_str:
+            return False
+        try:
+            return date.today() > date.fromisoformat(due_str)
+        except ValueError:
+            return False
+`;
+
+  const servicesYaml = `push_bill:
+  name: Push BESCOM Bill
+  description: Push a newly issued BESCOM monthly bill into Home Assistant for a specific Account ID.
+  fields:
+    account_id:
+      name: 10-Digit Account ID
+      required: true
+      example: "2243135158"
+      selector:
+        text:
+    bill_no:
+      name: Bill Number
+      required: true
+      example: "43340726C050061"
+      selector:
+        text:
+    net_payable:
+      name: Net Payable (INR)
+      required: true
+      example: 2332.00
+      selector:
+        number:
+          min: 0
+          max: 100000
+          step: 0.01
+    consumption_units:
+      name: Consumption (kWh)
+      example: 207
+      selector:
+        number:
+          min: 0
+          max: 10000
+    due_date:
+      name: Due Date (YYYY-MM-DD)
+      example: "2026-12-19"
+      selector:
+        text:
+
+mark_paid:
+  name: Mark Current Bill Paid
+  description: Clears the New Bill Available flag for the specified Account ID (or all accounts if omitted).
+  fields:
+    account_id:
+      name: 10-Digit Account ID (Optional)
+      selector:
+        text:
+
+refresh_bill:
+  name: Refresh BESCOM Bill
+  description: Trigger an immediate poll for one Account ID or all configured BESCOM accounts.
+  fields:
+    account_id:
+      name: 10-Digit Account ID (Optional)
+      selector:
+        text:
+`;
+
+  const translationsJson = JSON.stringify(
+    {
+      config: {
+        step: {
+          user: {
+            title: 'Add BESCOM Account',
+            description:
+              'Enter a 10-digit BESCOM Account ID to track monthly bills. Repeat Add Integration to configure additional meters or properties.',
+            data: {
+              account_id: '10-Digit BESCOM Account ID',
+              account_label: 'Account Nickname (e.g. Home, Office)',
+              rr_number: 'RR Number (Optional)',
+              mr_code: 'M.R Code (Optional)',
+              tariff: 'Tariff Category',
+              sanctioned_load_kw: 'Sanctioned Load (kW)',
+              gruha_jyothi_average: 'Gruha Jyothi FY22-23 Average (kWh)',
+              billing_cycle_day: 'Monthly Reading Day (1-28)',
+              poll_interval_hours: 'Poll Interval (Hours)',
+              polling_source: 'Bill Retrieval Method',
+              bridge_url: 'Optional Sidecar Bridge URL',
+              portal_username: 'BESCOM Portal Username (Optional)',
+              portal_password: 'BESCOM Portal Password (Optional)',
+              imap_host: 'IMAP Host (for E-Bill Emails)',
+              imap_username: 'IMAP Email (Optional)',
+              imap_password: 'IMAP App Password (Optional)',
+            },
+          },
+        },
+        error: {
+          invalid_account_id: 'Account ID must be a 10-digit BESCOM number.',
+        },
+        abort: {
+          already_configured: 'This BESCOM Account ID is already configured.',
+        },
+      },
+      options: {
+        step: {
+          init: {
+            title: 'BESCOM Account Options',
+            data: {
+              poll_interval_hours: 'Poll Interval (Hours)',
+              billing_cycle_day: 'Monthly Reading Day (1-28)',
+              polling_source: 'Bill Retrieval Method',
+              bridge_url: 'Sidecar Bridge URL',
+              imap_host: 'IMAP Host',
+              imap_username: 'IMAP Email',
+              imap_password: 'IMAP App Password',
+            },
+          },
+        },
+      },
+    },
+    null,
+    2
+  );
+
+  const hacsJson = JSON.stringify(
+    {
+      name: 'BESCOM Monthly Electricity Bill',
+      render_readme: true,
+      homeassistant: '2024.12.0',
+    },
+    null,
+    2
+  );
+
+  const readmeMd = `# BESCOM Monthly Electricity Bill — Home Assistant Integration
+
+Multi-account Home Assistant custom integration for **BESCOM** (Bangalore Electricity Supply Company Limited). Install once and add as many 10-digit BESCOM Account IDs as you need directly from Home Assistant's **Add Integration** UI.
+
+## Post-Install Setup (Multiple Accounts)
+
+1. Copy \`custom_components/bescom_bill/\` into your Home Assistant \`/config/custom_components/\` folder and restart Home Assistant.
+2. Go to **Settings -> Devices & Services -> Add Integration** and search for **BESCOM Monthly Electricity Bill**.
+3. Enter your first **10-digit BESCOM Account ID** and an optional nickname (e.g., \`Home\`, \`Office\`).
+4. Click **Add Integration** again to add additional BESCOM Account IDs. Each account creates its own Home Assistant device and namespaced sensors (e.g. \`sensor.bescom_home_net_payable\`, \`sensor.bescom_office_net_payable\`).
+
+## Energy Dashboard Setup
+
+Add each account's \`sensor.bescom_<nickname>_meter_reading\` entity under **Settings -> Dashboards -> Energy -> Electricity grid -> Grid consumption**.
+`;
+
+  return [
+    {
+      path: 'custom_components/bescom_bill/__init__.py',
+      label: '__init__.py',
+      language: 'python',
+      description: 'Multi-entry integration setup, per-account coordinator routing, and HA services',
+      content: initPy,
+    },
+    {
+      path: 'custom_components/bescom_bill/manifest.json',
+      label: 'manifest.json',
+      language: 'json',
+      description: 'Home Assistant integration metadata and Python dependencies',
+      content: manifestJson,
+    },
+    {
+      path: 'custom_components/bescom_bill/const.py',
+      label: 'const.py',
+      language: 'python',
+      description: 'Generic integration constants and config keys (no hardcoded Account IDs)',
+      content: constPy,
+    },
+    {
+      path: 'custom_components/bescom_bill/config_flow.py',
+      label: 'config_flow.py',
+      language: 'python',
+      description: 'Post-install Add Integration UI flow supporting multiple BESCOM Account IDs',
+      content: configFlowPy,
+    },
+    {
+      path: 'custom_components/bescom_bill/coordinator.py',
+      label: 'coordinator.py',
+      language: 'python',
+      description: 'Per-account DataUpdateCoordinator with isolated Store persistence, IMAP parser, and bridge polling',
+      content: coordinatorPy,
+    },
+    {
+      path: 'custom_components/bescom_bill/sensor.py',
+      label: 'sensor.py',
+      language: 'python',
+      description: 'Per-account DeviceInfo and monetary, energy, demand, power factor, and due date sensors',
+      content: sensorPy,
+    },
+    {
+      path: 'custom_components/bescom_bill/binary_sensor.py',
+      label: 'binary_sensor.py',
+      language: 'python',
+      description: 'Per-account New Bill Available and Bill Overdue binary sensors',
+      content: binarySensorPy,
+    },
+    {
+      path: 'custom_components/bescom_bill/services.yaml',
+      label: 'services.yaml',
+      language: 'yaml',
+      description: 'Account-aware service schemas for push_bill, mark_paid, and refresh_bill',
+      content: servicesYaml,
+    },
+    {
+      path: 'custom_components/bescom_bill/strings.json',
+      label: 'strings.json',
+      language: 'json',
+      description: 'Post-install multi-account config flow labels and validation errors',
+      content: translationsJson,
+    },
+    {
+      path: 'custom_components/bescom_bill/translations/en.json',
+      label: 'translations/en.json',
+      language: 'json',
+      description: 'English translation bundle for Home Assistant UI',
+      content: translationsJson,
+    },
+    {
+      path: 'hacs.json',
+      label: 'hacs.json',
+      language: 'json',
+      description: 'HACS custom repository manifest',
+      content: hacsJson,
+    },
+    {
+      path: 'README.md',
+      label: 'README.md',
+      language: 'markdown',
+      description: 'Post-install multi-account setup and Energy Dashboard guide',
+      content: readmeMd,
+    },
+  ];
+}
+
+export function generateLovelaceYaml(accounts: BescomAccountEntry[]): string {
+  const accountSections = accounts
+    .map(({ config }) => {
+      const slug = getAccountEntitySlug(config);
+      const label = config.accountLabel.trim() || config.accountId;
+      return `          - type: conditional
+            conditions:
+              - condition: state
+                entity: binary_sensor.${slug}_new_bill_available
+                state: "on"
+            card:
+              type: markdown
+              title: "New BESCOM Bill: ${label}"
+              content: >-
+                **Account ID:** ${config.accountId}${config.rrNumber ? ` (${config.rrNumber})` : ''}
+                **Bill Period:** {{ state_attr('sensor.${slug}_net_payable', 'bill_period') }}
+                **Amount Due:** ₹{{ states('sensor.${slug}_net_payable') }}
+                **Due Date:** {{ states('sensor.${slug}_due_date') }}
+
+          - type: grid
+            columns: 2
+            square: false
+            cards:
+              - type: tile
+                entity: sensor.${slug}_net_payable
+                name: "${label} · Net Payable"
+                icon: mdi:currency-inr
+                color: blue
+              - type: tile
+                entity: sensor.${slug}_consumption
+                name: "${label} · Units"
+                icon: mdi:flash
+                color: amber
+              - type: tile
+                entity: sensor.${slug}_due_date
+                name: "${label} · Due Date"
+                icon: mdi:calendar-clock
+              - type: tile
+                entity: binary_sensor.${slug}_bill_overdue
+                name: "${label} · Overdue"
+                icon: mdi:alert-circle-outline
+
+          - type: entities
+            title: "${label} (${config.accountId}) Breakdown"
+            show_header_toggle: false
+            entities:
+              - entity: sensor.${slug}_meter_reading
+                name: Present Meter Reading
+              - entity: sensor.${slug}_fixed_charges
+                name: Fixed Charges (${config.sanctionedLoadKw.toFixed(1)} kW)
+              - entity: sensor.${slug}_energy_charges
+                name: Energy Charges
+              - entity: sensor.${slug}_recorded_md
+                name: Recorded Max Demand
+              - entity: sensor.${slug}_power_factor
+                name: Power Factor
+              - type: button
+                name: Mark ${label} Bill Paid
+                action_name: Mark Paid
+                tap_action:
+                  action: call-service
+                  service: bescom_bill.mark_paid
+                  data:
+                    account_id: "${config.accountId}"`;
+    })
+    .join('\n\n');
+
+  return `title: BESCOM Electricity
+views:
+  - title: Monthly Bills
+    path: bescom-bills
+    icon: mdi:flash
+    cards:
+      - type: vertical-stack
+        cards:
+${accountSections}
+`;
+}
+
+export function generateAutomationsYaml(accounts: BescomAccountEntry[]): string {
+  return accounts
+    .map(({ config }) => {
+      const slug = getAccountEntitySlug(config);
+      const label = config.accountLabel.trim() || config.accountId;
+
+      return `- id: bescom_new_bill_${slug}
+  alias: "BESCOM (${label}): Notify when new monthly bill is available"
+  description: Sends a mobile notification whenever BESCOM issues a new monthly bill for ${config.accountId}.
+  trigger:
+    - platform: state
+      entity_id: binary_sensor.${slug}_new_bill_available
+      from: "off"
+      to: "on"
+  action:
+    - service: notify.mobile_app_phone
+      data:
+        title: "New BESCOM Bill · ${label}"
+        message: >-
+          Bill {{ state_attr('sensor.${slug}_net_payable', 'bill_no') }} for
+          {{ states('sensor.${slug}_consumption') }} kWh is ₹{{ states('sensor.${slug}_net_payable') }}.
+          Due on {{ states('sensor.${slug}_due_date') }}.
+        data:
+          tag: bescom-bill-${config.accountId}
+          url: /lovelace/bescom-bills
+
+- id: bescom_due_reminder_${slug}
+  alias: "BESCOM (${label}): Reminder ${config.dueReminderDays} days before due date"
+  trigger:
+    - platform: time
+      at: "09:30:00"
+  condition:
+    - condition: state
+      entity_id: binary_sensor.${slug}_new_bill_available
+      state: "on"
+    - condition: template
+      value_template: >-
+        {% set due = as_datetime(states('sensor.${slug}_due_date')) %}
+        {{ due is not none and ((due.date() - now().date()).days == ${config.dueReminderDays}) }}
+  action:
+    - service: notify.mobile_app_phone
+      data:
+        title: "BESCOM ${label} Due in ${config.dueReminderDays} Days"
+        message: >-
+          ₹{{ states('sensor.${slug}_net_payable') }} is due on {{ states('sensor.${slug}_due_date') }}
+          for Account ${config.accountId}.`;
+    })
+    .join('\n\n');
+}
