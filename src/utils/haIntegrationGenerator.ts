@@ -16,11 +16,14 @@ export function generateIntegrationFiles(): GeneratedFile[] {
     {
       domain: 'bescom_bill',
       name: 'BESCOM Monthly Electricity Bill',
-      codeowners: ['@bescom-ha'],
+      codeowners: ['@PrathikGopal'],
       config_flow: true,
-      documentation: 'https://github.com/bescom-ha/bescom_bill',
+      documentation:
+        'https://github.com/PrathikGopal/Bescom-Electricity-HomeAssistant-Integration',
       integration_type: 'service',
       iot_class: 'cloud_polling',
+      issue_tracker:
+        'https://github.com/PrathikGopal/Bescom-Electricity-HomeAssistant-Integration/issues',
       requirements: ['beautifulsoup4>=4.12.0'],
       version: '1.1.0',
     },
@@ -670,7 +673,7 @@ SENSORS: tuple[BescomSensorDescription, ...] = (
     ),
     BescomSensorDescription(
         key="consumption",
-        name="Monthly Consumption",
+        name="Consumption",
         icon="mdi:flash",
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL,
@@ -723,7 +726,7 @@ SENSORS: tuple[BescomSensorDescription, ...] = (
     ),
     BescomSensorDescription(
         key="recorded_md",
-        name="Recorded Max Demand",
+        name="Recorded MD",
         icon="mdi:gauge",
         device_class=SensorDeviceClass.POWER,
         native_unit_of_measurement=UnitOfPower.KILO_WATT,
@@ -916,7 +919,7 @@ class BescomBillOverdueBinarySensor(
     account_id:
       name: 10-Digit Account ID
       required: true
-      example: "2243135158"
+      example: "1234567890"
       selector:
         text:
     bill_no:

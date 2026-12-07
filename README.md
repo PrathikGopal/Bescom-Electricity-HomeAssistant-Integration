@@ -14,11 +14,11 @@ A multi-account Home Assistant custom integration for **BESCOM** (Bangalore Elec
 
 ## Installation
 
-### Option 1: Via HACS (Custom Repository)
+### Option 1: Via HACS (Custom Repository / Add from Link)
 
 1. Open **HACS** in Home Assistant.
-2. Click **Integrations** → **⋮** (top-right menu) → **Custom repositories**.
-3. Paste this GitHub repository URL, select **Integration** as the category, and click **Add**.
+2. In **HACS 2.x** (Marketplace UI), open **Browse** → **Add from link** (top-right). *(In older HACS 1.x, open **Integrations** → **⋮** → **Custom repositories**.)*
+3. Paste `https://github.com/PrathikGopal/Bescom-Electricity-HomeAssistant-Integration`, set **Type / Category** to **Integration**, and click **Add**.
 4. Search for **BESCOM Monthly Electricity Bill** in HACS and click **Download**.
 5. **Restart Home Assistant** (`Settings → System → Restart`).
 

@@ -86,3 +86,28 @@ test('buildZipArchive produces a valid PKZIP archive with expected header signat
   assert.equal(zipBytes[eocdOffset + 2], 0x05);
   assert.equal(zipBytes[eocdOffset + 3], 0x06);
 });
+
+test('Repository root includes valid HACS custom_components/bescom_bill files matching generator', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  const rootDir = process.cwd();
+  const files = generateIntegrationFiles().filter((f) => f.path !== 'README.md');
+
+  for (const file of files) {
+    const fullPath = path.join(rootDir, file.path);
+    assert.ok(fs.existsSync(fullPath), `Missing HACS repository file: ${file.path}`);
+    const diskContent = fs.readFileSync(fullPath, 'utf8').trimEnd();
+    assert.equal(diskContent, file.content.trimEnd(), `Drift detected in ${file.path}`);
+  }
+
+  const hacs = JSON.parse(fs.readFileSync(path.join(rootDir, 'hacs.json'), 'utf8'));
+  assert.equal(hacs.name, 'BESCOM Monthly Electricity Bill');
+
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(rootDir, 'custom_components/bescom_bill/manifest.json'), 'utf8')
+  );
+  assert.equal(manifest.domain, 'bescom_bill');
+  assert.equal(manifest.config_flow, true);
+  assert.ok(manifest.version);
+});

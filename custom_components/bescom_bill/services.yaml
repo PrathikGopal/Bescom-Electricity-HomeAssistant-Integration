@@ -1,0 +1,55 @@
+push_bill:
+  name: Push BESCOM Bill
+  description: Push a newly issued BESCOM monthly bill into Home Assistant for a specific Account ID.
+  fields:
+    account_id:
+      name: 10-Digit Account ID
+      required: true
+      example: "1234567890"
+      selector:
+        text:
+    bill_no:
+      name: Bill Number
+      required: true
+      example: "43340726C050061"
+      selector:
+        text:
+    net_payable:
+      name: Net Payable (INR)
+      required: true
+      example: 2332.00
+      selector:
+        number:
+          min: 0
+          max: 100000
+          step: 0.01
+    consumption_units:
+      name: Consumption (kWh)
+      example: 207
+      selector:
+        number:
+          min: 0
+          max: 10000
+    due_date:
+      name: Due Date (YYYY-MM-DD)
+      example: "2026-12-19"
+      selector:
+        text:
+
+mark_paid:
+  name: Mark Current Bill Paid
+  description: Clears the New Bill Available flag for the specified Account ID (or all accounts if omitted).
+  fields:
+    account_id:
+      name: 10-Digit Account ID (Optional)
+      selector:
+        text:
+
+refresh_bill:
+  name: Refresh BESCOM Bill
+  description: Trigger an immediate poll for one Account ID or all configured BESCOM accounts.
+  fields:
+    account_id:
+      name: 10-Digit Account ID (Optional)
+      selector:
+        text:

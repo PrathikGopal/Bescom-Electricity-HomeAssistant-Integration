@@ -1,0 +1,50 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add BESCOM Account",
+        "description": "Enter a 10-digit BESCOM Account ID to track monthly bills. Repeat Add Integration to configure additional meters or properties.",
+        "data": {
+          "account_id": "10-Digit BESCOM Account ID",
+          "account_label": "Account Nickname (e.g. Home, Office)",
+          "rr_number": "RR Number (Optional)",
+          "mr_code": "M.R Code (Optional)",
+          "tariff": "Tariff Category",
+          "sanctioned_load_kw": "Sanctioned Load (kW)",
+          "gruha_jyothi_average": "Gruha Jyothi FY22-23 Average (kWh)",
+          "billing_cycle_day": "Monthly Reading Day (1-28)",
+          "poll_interval_hours": "Poll Interval (Hours)",
+          "polling_source": "Bill Retrieval Method",
+          "bridge_url": "Optional Sidecar Bridge URL",
+          "portal_username": "BESCOM Portal Username (Optional)",
+          "portal_password": "BESCOM Portal Password (Optional)",
+          "imap_host": "IMAP Host (for E-Bill Emails)",
+          "imap_username": "IMAP Email (Optional)",
+          "imap_password": "IMAP App Password (Optional)"
+        }
+      }
+    },
+    "error": {
+      "invalid_account_id": "Account ID must be a 10-digit BESCOM number."
+    },
+    "abort": {
+      "already_configured": "This BESCOM Account ID is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "BESCOM Account Options",
+        "data": {
+          "poll_interval_hours": "Poll Interval (Hours)",
+          "billing_cycle_day": "Monthly Reading Day (1-28)",
+          "polling_source": "Bill Retrieval Method",
+          "bridge_url": "Sidecar Bridge URL",
+          "imap_host": "IMAP Host",
+          "imap_username": "IMAP Email",
+          "imap_password": "IMAP App Password"
+        }
+      }
+    }
+  }
+}
