@@ -1034,18 +1034,140 @@ refresh_bill:
 
   const readmeMd = `# BESCOM Monthly Electricity Bill — Home Assistant Integration
 
-Multi-account Home Assistant custom integration for **BESCOM** (Bangalore Electricity Supply Company Limited). Install once and add as many 10-digit BESCOM Account IDs as you need directly from Home Assistant's **Add Integration** UI.
+A multi-account Home Assistant custom integration for **BESCOM** (Bangalore Electricity Supply Company Limited). Install once and add one or more 10-digit BESCOM Account IDs directly from Home Assistant's **Add Integration** UI to track monthly bills, itemized tariff charges, meter readings, and payment due dates.
 
-## Post-Install Setup (Multiple Accounts)
+## Installation
 
-1. Copy \`custom_components/bescom_bill/\` into your Home Assistant \`/config/custom_components/\` folder and restart Home Assistant.
-2. Go to **Settings -> Devices & Services -> Add Integration** and search for **BESCOM Monthly Electricity Bill**.
-3. Enter your first **10-digit BESCOM Account ID** and an optional nickname (e.g., \`Home\`, \`Office\`).
-4. Click **Add Integration** again to add additional BESCOM Account IDs. Each account creates its own Home Assistant device and namespaced sensors (e.g. \`sensor.bescom_home_net_payable\`, \`sensor.bescom_office_net_payable\`).
+### Option 1: Via HACS (Custom Repository)
+
+1. Open **HACS** in Home Assistant.
+2. Click **Integrations** -> **⋮** (top-right menu) -> **Custom repositories**.
+3. Paste your GitHub repository URL, select **Integration** as the category, and click **Add**.
+4. Search for **BESCOM Monthly Electricity Bill** in HACS and click **Download**.
+5. **Restart Home Assistant** (\`Settings -> System -> Restart\`).
+
+### Option 2: Manual Installation
+
+1. Unzip and copy \`custom_components/bescom_bill/\` into your Home Assistant \`/config/custom_components/\` folder.
+2. **Restart Home Assistant** so the integration is discovered.
+
+## Post-Install Setup (Single or Multiple Account IDs)
+
+1. Go to **Settings -> Devices & Services -> + Add Integration**.
+2. Search for **BESCOM Monthly Electricity Bill**.
+3. Enter your **10-digit BESCOM Account ID**, an optional **Account Nickname** (e.g. \`Home\`, \`Office\`), and your preferred retrieval method (IMAP e-bill parser, local sidecar bridge, or webhook push).
+4. Click **Add Integration** again to add additional BESCOM Account IDs. Each account creates its own Home Assistant device and namespaced entities (e.g. \`sensor.bescom_home_net_payable\`, \`sensor.bescom_office_net_payable\`).
 
 ## Energy Dashboard Setup
 
 Add each account's \`sensor.bescom_<nickname>_meter_reading\` entity under **Settings -> Dashboards -> Energy -> Electricity grid -> Grid consumption**.
+
+## Lovelace UI Example
+
+\`\`\`yaml
+type: vertical-stack
+cards:
+  - type: conditional
+    conditions:
+      - condition: state
+        entity: binary_sensor.bescom_home_new_bill_available
+        state: "on"
+    card:
+      type: markdown
+      title: New BESCOM Monthly Bill Available
+      content: >-
+        **Account ID:** {{ state_attr('sensor.bescom_home_net_payable', 'account_id') }}
+        **Bill Period:** {{ state_attr('sensor.bescom_home_net_payable', 'bill_period') }}
+        **Amount Due:** ₹{{ states('sensor.bescom_home_net_payable') }}
+        **Due Date:** {{ states('sensor.bescom_home_due_date') }}
+
+  - type: grid
+    columns: 2
+    square: false
+    cards:
+      - type: tile
+        entity: sensor.bescom_home_net_payable
+        name: Net Payable
+        icon: mdi:currency-inr
+        color: blue
+      - type: tile
+        entity: sensor.bescom_home_consumption
+        name: Monthly Units
+        icon: mdi:flash
+        color: amber
+      - type: tile
+        entity: sensor.bescom_home_due_date
+        name: Payment Due Date
+        icon: mdi:calendar-clock
+      - type: tile
+        entity: binary_sensor.bescom_home_bill_overdue
+        name: Overdue Status
+        icon: mdi:alert-circle-outline
+
+  - type: entities
+    title: BESCOM Bill Breakdown
+    show_header_toggle: false
+    entities:
+      - entity: sensor.bescom_home_meter_reading
+        name: Present Meter Reading
+      - entity: sensor.bescom_home_fixed_charges
+        name: Fixed Charges
+      - entity: sensor.bescom_home_energy_charges
+        name: Energy Charges
+      - entity: sensor.bescom_home_recorded_md
+        name: Recorded Max Demand
+      - entity: sensor.bescom_home_power_factor
+        name: Power Factor
+      - type: button
+        name: Mark Current Bill as Paid
+        action_name: Mark Paid
+        tap_action:
+          action: call-service
+          service: bescom_bill.mark_paid
+          data:
+            account_id: "1234567890"
+\`\`\`
+
+## Automation Examples
+
+\`\`\`yaml
+- id: bescom_new_monthly_bill_alert
+  alias: "BESCOM (Home): Notify when new monthly bill is available"
+  trigger:
+    - platform: state
+      entity_id: binary_sensor.bescom_home_new_bill_available
+      from: "off"
+      to: "on"
+  action:
+    - service: notify.mobile_app_phone
+      data:
+        title: "New BESCOM Bill · Home"
+        message: >-
+          Bill {{ state_attr('sensor.bescom_home_net_payable', 'bill_no') }} for
+          {{ states('sensor.bescom_home_consumption') }} kWh is ₹{{ states('sensor.bescom_home_net_payable') }}.
+          Due on {{ states('sensor.bescom_home_due_date') }}.
+
+- id: bescom_bill_due_reminder
+  alias: "BESCOM (Home): Payment reminder 3 days before due date"
+  trigger:
+    - platform: time
+      at: "09:30:00"
+  condition:
+    - condition: state
+      entity_id: binary_sensor.bescom_home_new_bill_available
+      state: "on"
+    - condition: template
+      value_template: >-
+        {% set due = as_datetime(states('sensor.bescom_home_due_date')) %}
+        {{ due is not none and ((due.date() - now().date()).days == 3) }}
+  action:
+    - service: notify.mobile_app_phone
+      data:
+        title: "BESCOM Bill Due in 3 Days"
+        message: >-
+          ₹{{ states('sensor.bescom_home_net_payable') }} is due on
+          {{ states('sensor.bescom_home_due_date') }}.
+\`\`\`
 `;
 
   return [

@@ -35,6 +35,11 @@ test('generateIntegrationFiles produces generic multi-account custom_component w
 
   const initPy = files.find((f) => f.path.endsWith('__init__.py'));
   assert.ok(initPy?.content.includes('if not hass.data[DOMAIN]:'));
+
+  const readme = files.find((f) => f.path === 'README.md');
+  assert.ok(readme?.content.includes('## Lovelace UI Example'));
+  assert.ok(readme?.content.includes('## Automation Examples'));
+  assert.ok(readme?.content.includes('Via HACS'));
 });
 
 test('Lovelace and Automations YAML generate separate sections for multiple accounts', () => {
