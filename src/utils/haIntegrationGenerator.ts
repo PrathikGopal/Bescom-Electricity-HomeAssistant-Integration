@@ -25,7 +25,7 @@ export function generateIntegrationFiles(): GeneratedFile[] {
       issue_tracker:
         'https://github.com/PrathikGopal/Bescom-Electricity-HomeAssistant-Integration/issues',
       requirements: ['beautifulsoup4>=4.12.0', 'cryptography>=41.0.0'],
-      version: '1.2.0',
+      version: '1.3.0',
     },
     null,
     2
@@ -453,6 +453,24 @@ def _parse_bescom_date(raw: Any) -> str | None:
     return None
 
 
+def _parse_bescom_dmy_date(raw: Any) -> str | None:
+    """Normalize BESCOM DD-MM-YYYY payment dates into YYYY-MM-DD."""
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if re.match(r"^\\d{4}-\\d{2}-\\d{2}", text):
+        return text[:10]
+    cleaned = text.replace("/", "-")
+    for fmt in ("%d-%m-%Y", "%m-%d-%Y"):
+        try:
+            return datetime.strptime(cleaned, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return None
+
+
 def _safe_float(val: Any) -> float | None:
     if val is None or val == "":
         return None
@@ -549,6 +567,11 @@ class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._state["last_source"] = source
         await self._async_save()
         self.async_set_updated_data(dict(self._state))
+
+        if not prev and self.entry.entry_id in self.hass.data.get(DOMAIN, {}):
+            self.hass.async_create_task(
+                self.hass.config_entries.async_reload(self.entry.entry_id)
+            )
 
     async def async_mark_paid(self) -> None:
         """Mark the latest bill for this Account ID as paid."""
@@ -675,11 +698,19 @@ class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "/api/v1/ccc/getAccountDetails",
             {"accountId": self.account_id},
         )
+        payments_resp = await self._post_bescom_api(
+            session,
+            "/api/v1/paymentsHistoryDetails",
+            {"AccountID": self.account_id},
+        )
 
         bill_info = (bill_details_resp or {}).get("CustomerAccountBillInfo") or {}
         history_list = (history_resp or {}).get("billConsumptionDetails") or []
         latest_hist = history_list[0] if history_list else {}
+        prev_hist = history_list[1] if len(history_list) > 1 else {}
         ccc_data = (ccc_resp or {}).get("data") or {}
+        payments_list = (payments_resp or {}).get("data") or []
+        latest_payment = payments_list[0] if payments_list else {}
 
         bill_id = (
             bill_info.get("billId")
@@ -714,7 +745,19 @@ class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         due_balance = _safe_float(consumer_entity.get("dueAmount"))
         if due_balance is None:
             due_balance = _safe_float(bill_info.get("dueAmount"))
-        status = "paid" if (due_balance is not None and due_balance <= 0) else "unpaid"
+        if due_balance is None:
+            due_balance = net_payable
+        status = "paid" if due_balance <= 0 else "unpaid"
+
+        current_demand = hist_demand
+        if current_demand is None:
+            current_demand = _safe_float(bill_info.get("dueAmount"))
+        if current_demand is None:
+            current_demand = net_payable
+
+        arrears = hist_arrears if hist_arrears is not None else _safe_float(bill_info.get("previousAmount"))
+        if arrears is None:
+            arrears = 0.0
 
         due_date = _parse_bescom_date(
             bill_info.get("dueDate") or consumer_entity.get("billDueDate")
@@ -737,6 +780,14 @@ class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         prev_reading = _safe_int(meter.get("PreviousReading"))
         pres_reading = _safe_int(meter.get("CurrentReading"))
+        prev_month_units = _safe_int(prev_hist.get("sQAmount1"))
+
+        unit_samples = [
+            u for u in (_safe_int(item.get("sQAmount1")) for item in history_list[:6]) if u is not None
+        ]
+        avg_monthly_units = (
+            round(sum(unit_samples) / len(unit_samples), 1) if unit_samples else None
+        )
 
         recent_bills = [
             {
@@ -749,33 +800,56 @@ class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             }
             for item in history_list[:6]
         ]
+        recent_payments = [
+            {
+                "payment_id": str(item.get("PaymentID", "")),
+                "payment_date": _parse_bescom_dmy_date(item.get("PaymentDate")),
+                "amount": _safe_float(item.get("PaymentAmount")),
+            }
+            for item in payments_list[:6]
+        ]
 
         result: dict[str, Any] = {
             "bill_no": str(bill_id).strip(),
             "net_payable": net_payable,
-            "due_balance": due_balance if due_balance is not None else net_payable,
+            "due_balance": due_balance,
+            "current_demand": current_demand,
+            "arrears": arrears,
             "status": status,
             "constant": 1,
             "recent_bills": recent_bills,
+            "recent_payments": recent_payments,
         }
         if consumption is not None:
             result["consumption_units"] = consumption
+        if prev_month_units is not None:
+            result["prev_month_consumption"] = prev_month_units
+        if avg_monthly_units is not None:
+            result["avg_monthly_consumption"] = avg_monthly_units
         if prev_reading is not None:
             result["prev_reading"] = prev_reading
         if pres_reading is not None:
             result["pres_reading"] = pres_reading
         if reading_date:
             result["reading_date"] = reading_date
+        if bill_date:
+            result["bill_date"] = bill_date
         if due_date:
             result["due_date"] = due_date
         if bill_period:
             result["bill_period"] = bill_period
-        if hist_arrears is not None:
-            result["arrears"] = hist_arrears
-        if hist_demand is not None:
-            result["current_demand"] = hist_demand
         if meter.get("MeterID"):
             result["meter_id"] = str(meter["MeterID"])
+
+        last_pay_amt = _safe_float(latest_payment.get("PaymentAmount"))
+        last_pay_date = _parse_bescom_dmy_date(latest_payment.get("PaymentDate"))
+        if last_pay_amt is not None:
+            result["last_payment_amount"] = last_pay_amt
+        if last_pay_date:
+            result["last_payment_date"] = last_pay_date
+        if latest_payment.get("PaymentID"):
+            result["last_payment_id"] = str(latest_payment["PaymentID"])
+
         if ccc_data.get("RRNo"):
             result["rr_number"] = str(ccc_data["RRNo"]).strip()
         if ccc_data.get("ConsumerName") or consumer_entity.get("accountName"):
@@ -786,6 +860,10 @@ class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             result["subdivision"] = str(
                 ccc_data.get("SubDivisionName") or consumer_entity.get("subdivisionName")
             ).strip()
+        if ccc_data.get("DivisionName"):
+            result["division"] = str(ccc_data["DivisionName"]).strip()
+        if ccc_data.get("SectionName"):
+            result["section"] = str(ccc_data["SectionName"]).strip()
         if ccc_data.get("ApplicableTariff") or consumer_entity.get("tariff"):
             result["tariff"] = str(
                 ccc_data.get("ApplicableTariff") or consumer_entity.get("tariff")
@@ -795,6 +873,15 @@ class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         if sanctioned_kw is not None:
             result["sanctioned_load_kw"] = sanctioned_kw
+        supply_voltage = _safe_float(ccc_data.get("DrawelVoltageClass"))
+        if supply_voltage is not None:
+            result["supply_voltage"] = supply_voltage
+        if consumer_entity.get("meterType"):
+            result["meter_type"] = str(consumer_entity["meterType"]).strip()
+        if consumer_entity.get("billCycCd"):
+            result["bill_cycle"] = str(consumer_entity["billCycCd"]).strip()
+        if consumer_entity.get("premId"):
+            result["premise_id"] = str(consumer_entity["premId"]).strip()
 
         return result
 
@@ -912,8 +999,9 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import UnitOfEnergy, UnitOfPower
+from homeassistant.const import UnitOfElectricPotential, UnitOfEnergy, UnitOfPower
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -939,6 +1027,15 @@ def _parse_iso_date(value: str | None) -> date | None:
         return None
 
 
+def _days_until_due(bill: dict[str, Any]) -> int | None:
+    if bill.get("status") == "paid":
+        return 0
+    due = _parse_iso_date(bill.get("due_date"))
+    if not due:
+        return None
+    return (due - date.today()).days
+
+
 SENSORS: tuple[BescomSensorDescription, ...] = (
     BescomSensorDescription(
         key="net_payable",
@@ -950,27 +1047,58 @@ SENSORS: tuple[BescomSensorDescription, ...] = (
         value_fn=lambda bill: float(bill["net_payable"]) if "net_payable" in bill else None,
         attr_fn=lambda bill: {
             "bill_no": bill.get("bill_no"),
+            "bill_date": bill.get("bill_date"),
             "bill_period": bill.get("bill_period"),
             "due_date": bill.get("due_date"),
             "due_balance": bill.get("due_balance"),
             "current_demand": bill.get("current_demand"),
+            "arrears": bill.get("arrears"),
+            "payment_status": bill.get("status"),
+            "consumer_name": bill.get("consumer_name"),
+            "subdivision": bill.get("subdivision"),
+            "division": bill.get("division"),
+            "section": bill.get("section"),
+            "tariff": bill.get("tariff"),
+            "sanctioned_load_kw": bill.get("sanctioned_load_kw"),
+            "supply_voltage": bill.get("supply_voltage"),
+            "meter_type": bill.get("meter_type"),
+            "bill_cycle": bill.get("bill_cycle"),
+            "premise_id": bill.get("premise_id"),
+            "recent_bills": bill.get("recent_bills"),
+            "recent_payments": bill.get("recent_payments"),
             "fixed_charges": bill.get("fixed_charges"),
             "energy_charges": bill.get("energy_charges"),
             "fppca_charges": bill.get("fppca_charges"),
             "pg_surcharge": bill.get("pg_surcharge"),
             "tax_amount": bill.get("tax_amount"),
-            "interest": bill.get("interest"),
-            "true_up_ec": bill.get("true_up_ec"),
-            "true_up_tax": bill.get("true_up_tax"),
-            "arrears": bill.get("arrears"),
-            "payment_status": bill.get("status"),
-            "consumer_name": bill.get("consumer_name"),
-            "subdivision": bill.get("subdivision"),
-            "tariff": bill.get("tariff"),
-            "sanctioned_load_kw": bill.get("sanctioned_load_kw"),
-            "meter_id": bill.get("meter_id"),
-            "recent_bills": bill.get("recent_bills"),
         },
+    ),
+    BescomSensorDescription(
+        key="due_balance",
+        name="Due Balance",
+        icon="mdi:cash-clock",
+        device_class=SensorDeviceClass.MONETARY,
+        state_class=SensorStateClass.TOTAL,
+        native_unit_of_measurement="INR",
+        value_fn=lambda bill: float(bill["due_balance"]) if "due_balance" in bill else None,
+    ),
+    BescomSensorDescription(
+        key="current_demand",
+        name="Current Demand",
+        icon="mdi:receipt-text-outline",
+        device_class=SensorDeviceClass.MONETARY,
+        native_unit_of_measurement="INR",
+        value_fn=lambda bill: (
+            float(bill["current_demand"]) if "current_demand" in bill else None
+        ),
+    ),
+    BescomSensorDescription(
+        key="arrears",
+        name="Arrears",
+        icon="mdi:history",
+        device_class=SensorDeviceClass.MONETARY,
+        native_unit_of_measurement="INR",
+        value_fn=lambda bill: float(bill["arrears"]) if "arrears" in bill else None,
     ),
     BescomSensorDescription(
         key="consumption",
@@ -999,11 +1127,147 @@ SENSORS: tuple[BescomSensorDescription, ...] = (
         attr_fn=lambda bill: {"reading_date": bill.get("reading_date")},
     ),
     BescomSensorDescription(
+        key="previous_meter_reading",
+        name="Previous Meter Reading",
+        icon="mdi:counter",
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        value_fn=lambda bill: int(bill["prev_reading"]) if "prev_reading" in bill else None,
+    ),
+    BescomSensorDescription(
+        key="prev_month_consumption",
+        name="Previous Month Consumption",
+        icon="mdi:flash-outline",
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        value_fn=lambda bill: (
+            int(bill["prev_month_consumption"])
+            if "prev_month_consumption" in bill
+            else None
+        ),
+    ),
+    BescomSensorDescription(
+        key="avg_monthly_consumption",
+        name="Average Monthly Consumption",
+        icon="mdi:chart-line",
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        value_fn=lambda bill: (
+            float(bill["avg_monthly_consumption"])
+            if "avg_monthly_consumption" in bill
+            else None
+        ),
+    ),
+    BescomSensorDescription(
         key="due_date",
         name="Due Date",
         icon="mdi:calendar-clock",
         device_class=SensorDeviceClass.DATE,
         value_fn=lambda bill: _parse_iso_date(bill.get("due_date")),
+    ),
+    BescomSensorDescription(
+        key="bill_date",
+        name="Bill Date",
+        icon="mdi:calendar-check",
+        device_class=SensorDeviceClass.DATE,
+        value_fn=lambda bill: _parse_iso_date(bill.get("bill_date")),
+    ),
+    BescomSensorDescription(
+        key="days_until_due",
+        name="Days Until Due",
+        icon="mdi:timer-sand",
+        native_unit_of_measurement="days",
+        value_fn=_days_until_due,
+    ),
+    BescomSensorDescription(
+        key="bill_period",
+        name="Bill Period",
+        icon="mdi:calendar-range",
+        value_fn=lambda bill: bill.get("bill_period"),
+    ),
+    BescomSensorDescription(
+        key="bill_number",
+        name="Bill Number",
+        icon="mdi:identifier",
+        value_fn=lambda bill: bill.get("bill_no"),
+    ),
+    BescomSensorDescription(
+        key="payment_status",
+        name="Payment Status",
+        icon="mdi:check-decagram",
+        value_fn=lambda bill: (
+            str(bill["status"]).capitalize() if bill.get("status") else None
+        ),
+    ),
+    BescomSensorDescription(
+        key="last_payment_amount",
+        name="Last Payment Amount",
+        icon="mdi:credit-card-check-outline",
+        device_class=SensorDeviceClass.MONETARY,
+        native_unit_of_measurement="INR",
+        value_fn=lambda bill: (
+            float(bill["last_payment_amount"])
+            if "last_payment_amount" in bill
+            else None
+        ),
+        attr_fn=lambda bill: {"payment_id": bill.get("last_payment_id")},
+    ),
+    BescomSensorDescription(
+        key="last_payment_date",
+        name="Last Payment Date",
+        icon="mdi:calendar-check-outline",
+        device_class=SensorDeviceClass.DATE,
+        value_fn=lambda bill: _parse_iso_date(bill.get("last_payment_date")),
+    ),
+    BescomSensorDescription(
+        key="sanctioned_load",
+        name="Sanctioned Load",
+        icon="mdi:transmission-tower",
+        device_class=SensorDeviceClass.POWER,
+        native_unit_of_measurement=UnitOfPower.KILO_WATT,
+        value_fn=lambda bill: (
+            float(bill["sanctioned_load_kw"]) if "sanctioned_load_kw" in bill else None
+        ),
+    ),
+    BescomSensorDescription(
+        key="supply_voltage",
+        name="Supply Voltage",
+        icon="mdi:sine-wave",
+        device_class=SensorDeviceClass.VOLTAGE,
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        value_fn=lambda bill: (
+            float(bill["supply_voltage"]) if "supply_voltage" in bill else None
+        ),
+    ),
+    BescomSensorDescription(
+        key="tariff",
+        name="Tariff",
+        icon="mdi:tag-outline",
+        value_fn=lambda bill: bill.get("tariff"),
+    ),
+    BescomSensorDescription(
+        key="rr_number",
+        name="RR Number",
+        icon="mdi:card-account-details-outline",
+        value_fn=lambda bill: bill.get("rr_number"),
+    ),
+    BescomSensorDescription(
+        key="meter_type",
+        name="Meter Type",
+        icon="mdi:meter-electric-outline",
+        value_fn=lambda bill: bill.get("meter_type"),
+    ),
+    BescomSensorDescription(
+        key="subdivision",
+        name="Subdivision",
+        icon="mdi:office-building-marker-outline",
+        value_fn=lambda bill: bill.get("subdivision"),
+    ),
+    BescomSensorDescription(
+        key="consumer_name",
+        name="Consumer Name",
+        icon="mdi:account-outline",
+        value_fn=lambda bill: bill.get("consumer_name"),
     ),
     BescomSensorDescription(
         key="fixed_charges",
@@ -1056,8 +1320,9 @@ def build_device_info(
         if coordinator.account_label
         else f"BESCOM {coordinator.account_id}"
     )
-    rr = entry.data.get(CONF_RR_NUMBER, "")
-    tariff = entry.data.get(CONF_TARIFF, "LT1")
+    bill = coordinator.data.get("latest_bill") if coordinator.data else None
+    rr = (bill or {}).get("rr_number") or entry.data.get(CONF_RR_NUMBER, "")
+    tariff = (bill or {}).get("tariff") or entry.data.get(CONF_TARIFF, "LT1")
     model = f"Tariff {tariff} · RR {rr}" if rr else f"Tariff {tariff}"
     return DeviceInfo(
         identifiers={(DOMAIN, coordinator.account_id)},
@@ -1073,10 +1338,37 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up BESCOM sensors for a configured Account ID."""
+    """Set up BESCOM sensors for a configured Account ID, omitting Unknown fields."""
     coordinator: BescomDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
+    bill = coordinator.data.get("latest_bill") if coordinator.data else None
+
+    if bill:
+        descriptions = [
+            description
+            for description in SENSORS
+            if description.value_fn(bill) is not None
+        ]
+    else:
+        core_keys = {"net_payable", "consumption", "meter_reading", "due_date"}
+        descriptions = [
+            description for description in SENSORS if description.key in core_keys
+        ]
+
+    ent_reg = er.async_get(hass)
+    active_unique_ids = {
+        f"bescom_{coordinator.account_id}_{description.key}"
+        for description in descriptions
+    }
+    for entity_entry in er.async_entries_for_config_entry(ent_reg, entry.entry_id):
+        if (
+            entity_entry.domain == "sensor"
+            and entity_entry.unique_id not in active_unique_ids
+        ):
+            ent_reg.async_remove(entity_entry.entity_id)
+
     async_add_entities(
-        BescomBillSensor(coordinator, entry, description) for description in SENSORS
+        BescomBillSensor(coordinator, entry, description)
+        for description in descriptions
     )
 
 
@@ -1412,16 +1704,20 @@ cards:
     title: BESCOM Bill Breakdown
     show_header_toggle: false
     entities:
+      - entity: sensor.bescom_home_due_balance
+        name: Due Balance
+      - entity: sensor.bescom_home_current_demand
+        name: Current Demand
       - entity: sensor.bescom_home_meter_reading
         name: Present Meter Reading
-      - entity: sensor.bescom_home_fixed_charges
-        name: Fixed Charges
-      - entity: sensor.bescom_home_energy_charges
-        name: Energy Charges
-      - entity: sensor.bescom_home_recorded_md
-        name: Recorded Max Demand
-      - entity: sensor.bescom_home_power_factor
-        name: Power Factor
+      - entity: sensor.bescom_home_previous_meter_reading
+        name: Previous Meter Reading
+      - entity: sensor.bescom_home_days_until_due
+        name: Days Until Due
+      - entity: sensor.bescom_home_last_payment_amount
+        name: Last Payment Amount
+      - entity: sensor.bescom_home_sanctioned_load
+        name: Sanctioned Load
       - type: button
         name: Mark Current Bill as Paid
         action_name: Mark Paid
@@ -1608,16 +1904,20 @@ export function generateLovelaceYaml(accounts: BescomAccountEntry[]): string {
             title: "${label} (${config.accountId}) Breakdown"
             show_header_toggle: false
             entities:
+              - entity: sensor.${slug}_due_balance
+                name: Due Balance
+              - entity: sensor.${slug}_current_demand
+                name: Current Demand
               - entity: sensor.${slug}_meter_reading
                 name: Present Meter Reading
-              - entity: sensor.${slug}_fixed_charges
-                name: Fixed Charges (${config.sanctionedLoadKw.toFixed(1)} kW)
-              - entity: sensor.${slug}_energy_charges
-                name: Energy Charges
-              - entity: sensor.${slug}_recorded_md
-                name: Recorded Max Demand
-              - entity: sensor.${slug}_power_factor
-                name: Power Factor
+              - entity: sensor.${slug}_previous_meter_reading
+                name: Previous Meter Reading
+              - entity: sensor.${slug}_days_until_due
+                name: Days Until Due
+              - entity: sensor.${slug}_last_payment_amount
+                name: Last Payment Amount
+              - entity: sensor.${slug}_sanctioned_load
+                name: Sanctioned Load (${config.sanctionedLoadKw.toFixed(1)} kW)
               - type: button
                 name: Mark ${label} Bill Paid
                 action_name: Mark Paid

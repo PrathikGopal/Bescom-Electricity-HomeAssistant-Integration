@@ -73,16 +73,34 @@ For an account nicknamed `Home` (slug `bescom_home`), the integration creates:
 
 | Entity ID | Type | Description |
 | --- | --- | --- |
-| `sensor.bescom_home_net_payable` | `monetary` (INR) | Total Net Payable; includes itemized charge breakdown in attributes |
+| `sensor.bescom_home_net_payable` | `monetary` (INR) | Total Net Payable; includes 6-month history & metadata in attributes |
+| `sensor.bescom_home_due_balance` | `monetary` (INR) | Current unpaid amount due (`₹0` once paid) |
+| `sensor.bescom_home_current_demand` | `monetary` (INR) | Current cycle demand charges |
+| `sensor.bescom_home_arrears` | `monetary` (INR) | Carry-forward arrears |
 | `sensor.bescom_home_consumption` | `energy` (kWh) | Monthly billed consumption units |
-| `sensor.bescom_home_meter_reading` | `energy` (kWh) | Cumulative meter reading (`total_increasing` for Energy Dashboard) |
+| `sensor.bescom_home_meter_reading` | `energy` (kWh) | Present cumulative meter reading (`total_increasing` for Energy Dashboard) |
+| `sensor.bescom_home_previous_meter_reading` | `energy` (kWh) | Previous billing cycle meter reading |
+| `sensor.bescom_home_previous_month_consumption` | `energy` (kWh) | Prior month consumption units |
+| `sensor.bescom_home_average_monthly_consumption` | `energy` (kWh) | 6-month average monthly consumption |
 | `sensor.bescom_home_due_date` | `date` | Payment due date (`YYYY-MM-DD`) |
-| `sensor.bescom_home_fixed_charges` | `monetary` (INR) | Fixed load charges |
-| `sensor.bescom_home_energy_charges` | `monetary` (INR) | Energy slab charges |
-| `sensor.bescom_home_recorded_md` | `power` (kW) | Recorded maximum demand |
-| `sensor.bescom_home_power_factor` | `power_factor` | Meter power factor |
+| `sensor.bescom_home_bill_date` | `date` | Bill issue date (`YYYY-MM-DD`) |
+| `sensor.bescom_home_days_until_due` | `days` | Days remaining until due date (`0` when paid) |
+| `sensor.bescom_home_bill_period` | `string` | Billing reading period (`YYYY-MM-DD to YYYY-MM-DD`) |
+| `sensor.bescom_home_bill_number` | `string` | Latest BESCOM Bill ID / Number |
+| `sensor.bescom_home_payment_status` | `string` | `Unpaid` or `Paid` |
+| `sensor.bescom_home_last_payment_amount` | `monetary` (INR) | Most recent payment recorded on BESCOM |
+| `sensor.bescom_home_last_payment_date` | `date` | Date of most recent recorded payment |
+| `sensor.bescom_home_sanctioned_load` | `power` (kW) | Sanctioned load (`kW`) |
+| `sensor.bescom_home_supply_voltage` | `voltage` (V) | Supply voltage (`230 V` / `440 V`) |
+| `sensor.bescom_home_tariff` | `string` | Applicable BESCOM tariff code (e.g. `1LT2A1-N`) |
+| `sensor.bescom_home_rr_number` | `string` | BESCOM RR Number |
+| `sensor.bescom_home_meter_type` | `string` | Meter model/type (e.g. `EDL-LTP1`) |
+| `sensor.bescom_home_subdivision` | `string` | BESCOM subdivision name |
+| `sensor.bescom_home_consumer_name` | `string` | Registered consumer name |
 | `binary_sensor.bescom_home_new_bill_available` | `update` | `on` when an unpaid monthly bill is available |
 | `binary_sensor.bescom_home_bill_overdue` | `problem` | `on` if current date is past `due_date` while unpaid |
+
+*(Sensors without data from BESCOM—such as itemized `fixed_charges`, `energy_charges`, `recorded_md`, or `power_factor`—are automatically omitted unless provided via IMAP or `bescom_bill.push_bill`, preventing `Unknown` entities.)*
 
 ### Services
 
@@ -150,16 +168,22 @@ cards:
     title: BESCOM Bill Breakdown
     show_header_toggle: false
     entities:
+      - entity: sensor.bescom_home_due_balance
+        name: Due Balance
+      - entity: sensor.bescom_home_current_demand
+        name: Current Demand
       - entity: sensor.bescom_home_meter_reading
         name: Present Meter Reading
-      - entity: sensor.bescom_home_fixed_charges
-        name: Fixed Charges
-      - entity: sensor.bescom_home_energy_charges
-        name: Energy Charges
-      - entity: sensor.bescom_home_recorded_md
-        name: Recorded Max Demand
-      - entity: sensor.bescom_home_power_factor
-        name: Power Factor
+      - entity: sensor.bescom_home_previous_meter_reading
+        name: Previous Meter Reading
+      - entity: sensor.bescom_home_days_until_due
+        name: Days Until Due
+      - entity: sensor.bescom_home_last_payment_amount
+        name: Last Payment Amount
+      - entity: sensor.bescom_home_last_payment_date
+        name: Last Payment Date
+      - entity: sensor.bescom_home_sanctioned_load
+        name: Sanctioned Load
       - type: button
         name: Mark Current Bill as Paid
         action_name: Mark Paid

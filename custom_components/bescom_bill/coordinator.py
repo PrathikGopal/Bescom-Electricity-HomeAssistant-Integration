@@ -109,6 +109,24 @@ def _parse_bescom_date(raw: Any) -> str | None:
     return None
 
 
+def _parse_bescom_dmy_date(raw: Any) -> str | None:
+    """Normalize BESCOM DD-MM-YYYY payment dates into YYYY-MM-DD."""
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if re.match(r"^\d{4}-\d{2}-\d{2}", text):
+        return text[:10]
+    cleaned = text.replace("/", "-")
+    for fmt in ("%d-%m-%Y", "%m-%d-%Y"):
+        try:
+            return datetime.strptime(cleaned, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return None
+
+
 def _safe_float(val: Any) -> float | None:
     if val is None or val == "":
         return None
@@ -205,6 +223,11 @@ class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._state["last_source"] = source
         await self._async_save()
         self.async_set_updated_data(dict(self._state))
+
+        if not prev and self.entry.entry_id in self.hass.data.get(DOMAIN, {}):
+            self.hass.async_create_task(
+                self.hass.config_entries.async_reload(self.entry.entry_id)
+            )
 
     async def async_mark_paid(self) -> None:
         """Mark the latest bill for this Account ID as paid."""
@@ -331,11 +354,19 @@ class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "/api/v1/ccc/getAccountDetails",
             {"accountId": self.account_id},
         )
+        payments_resp = await self._post_bescom_api(
+            session,
+            "/api/v1/paymentsHistoryDetails",
+            {"AccountID": self.account_id},
+        )
 
         bill_info = (bill_details_resp or {}).get("CustomerAccountBillInfo") or {}
         history_list = (history_resp or {}).get("billConsumptionDetails") or []
         latest_hist = history_list[0] if history_list else {}
+        prev_hist = history_list[1] if len(history_list) > 1 else {}
         ccc_data = (ccc_resp or {}).get("data") or {}
+        payments_list = (payments_resp or {}).get("data") or []
+        latest_payment = payments_list[0] if payments_list else {}
 
         bill_id = (
             bill_info.get("billId")
@@ -370,7 +401,19 @@ class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         due_balance = _safe_float(consumer_entity.get("dueAmount"))
         if due_balance is None:
             due_balance = _safe_float(bill_info.get("dueAmount"))
-        status = "paid" if (due_balance is not None and due_balance <= 0) else "unpaid"
+        if due_balance is None:
+            due_balance = net_payable
+        status = "paid" if due_balance <= 0 else "unpaid"
+
+        current_demand = hist_demand
+        if current_demand is None:
+            current_demand = _safe_float(bill_info.get("dueAmount"))
+        if current_demand is None:
+            current_demand = net_payable
+
+        arrears = hist_arrears if hist_arrears is not None else _safe_float(bill_info.get("previousAmount"))
+        if arrears is None:
+            arrears = 0.0
 
         due_date = _parse_bescom_date(
             bill_info.get("dueDate") or consumer_entity.get("billDueDate")
@@ -393,6 +436,14 @@ class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         prev_reading = _safe_int(meter.get("PreviousReading"))
         pres_reading = _safe_int(meter.get("CurrentReading"))
+        prev_month_units = _safe_int(prev_hist.get("sQAmount1"))
+
+        unit_samples = [
+            u for u in (_safe_int(item.get("sQAmount1")) for item in history_list[:6]) if u is not None
+        ]
+        avg_monthly_units = (
+            round(sum(unit_samples) / len(unit_samples), 1) if unit_samples else None
+        )
 
         recent_bills = [
             {
@@ -405,33 +456,56 @@ class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             }
             for item in history_list[:6]
         ]
+        recent_payments = [
+            {
+                "payment_id": str(item.get("PaymentID", "")),
+                "payment_date": _parse_bescom_dmy_date(item.get("PaymentDate")),
+                "amount": _safe_float(item.get("PaymentAmount")),
+            }
+            for item in payments_list[:6]
+        ]
 
         result: dict[str, Any] = {
             "bill_no": str(bill_id).strip(),
             "net_payable": net_payable,
-            "due_balance": due_balance if due_balance is not None else net_payable,
+            "due_balance": due_balance,
+            "current_demand": current_demand,
+            "arrears": arrears,
             "status": status,
             "constant": 1,
             "recent_bills": recent_bills,
+            "recent_payments": recent_payments,
         }
         if consumption is not None:
             result["consumption_units"] = consumption
+        if prev_month_units is not None:
+            result["prev_month_consumption"] = prev_month_units
+        if avg_monthly_units is not None:
+            result["avg_monthly_consumption"] = avg_monthly_units
         if prev_reading is not None:
             result["prev_reading"] = prev_reading
         if pres_reading is not None:
             result["pres_reading"] = pres_reading
         if reading_date:
             result["reading_date"] = reading_date
+        if bill_date:
+            result["bill_date"] = bill_date
         if due_date:
             result["due_date"] = due_date
         if bill_period:
             result["bill_period"] = bill_period
-        if hist_arrears is not None:
-            result["arrears"] = hist_arrears
-        if hist_demand is not None:
-            result["current_demand"] = hist_demand
         if meter.get("MeterID"):
             result["meter_id"] = str(meter["MeterID"])
+
+        last_pay_amt = _safe_float(latest_payment.get("PaymentAmount"))
+        last_pay_date = _parse_bescom_dmy_date(latest_payment.get("PaymentDate"))
+        if last_pay_amt is not None:
+            result["last_payment_amount"] = last_pay_amt
+        if last_pay_date:
+            result["last_payment_date"] = last_pay_date
+        if latest_payment.get("PaymentID"):
+            result["last_payment_id"] = str(latest_payment["PaymentID"])
+
         if ccc_data.get("RRNo"):
             result["rr_number"] = str(ccc_data["RRNo"]).strip()
         if ccc_data.get("ConsumerName") or consumer_entity.get("accountName"):
@@ -442,6 +516,10 @@ class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             result["subdivision"] = str(
                 ccc_data.get("SubDivisionName") or consumer_entity.get("subdivisionName")
             ).strip()
+        if ccc_data.get("DivisionName"):
+            result["division"] = str(ccc_data["DivisionName"]).strip()
+        if ccc_data.get("SectionName"):
+            result["section"] = str(ccc_data["SectionName"]).strip()
         if ccc_data.get("ApplicableTariff") or consumer_entity.get("tariff"):
             result["tariff"] = str(
                 ccc_data.get("ApplicableTariff") or consumer_entity.get("tariff")
@@ -451,6 +529,15 @@ class BescomDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         if sanctioned_kw is not None:
             result["sanctioned_load_kw"] = sanctioned_kw
+        supply_voltage = _safe_float(ccc_data.get("DrawelVoltageClass"))
+        if supply_voltage is not None:
+            result["supply_voltage"] = supply_voltage
+        if consumer_entity.get("meterType"):
+            result["meter_type"] = str(consumer_entity["meterType"]).strip()
+        if consumer_entity.get("billCycCd"):
+            result["bill_cycle"] = str(consumer_entity["billCycCd"]).strip()
+        if consumer_entity.get("premId"):
+            result["premise_id"] = str(consumer_entity["premId"]).strip()
 
         return result
 
